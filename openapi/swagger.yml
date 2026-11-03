@@ -93,7 +93,7 @@ info:
     * Timestamps are ISO-8601 / RFC 3339 in UTC, times of day are `HH:MM` (00:00-23:59).
     * IDs are UUIDs.
 servers:
-  - url: http://localhost:3000
+  - url: http://192.168.178.60:3000
     description: Local development (default `ADDR=0.0.0.0:3000`)
 tags:
   - name: Health
