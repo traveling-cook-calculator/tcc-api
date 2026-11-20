@@ -91,6 +91,8 @@ fn test_invitation_email_body_differs_when_verification_required() {
         &None,
         &vec![],
         false,
+        false,
+        false,
     );
     let mail_with = unique_test_email("with-verification");
     create_self_service_team_with_mail(&project_with, &mail_with);

@@ -48,9 +48,10 @@ info:
     * Rate limit per IP: 5 requests/s, burst 20 -> `429` with `Retry-After`
       (can be disabled with `DISABLE_RATE_LIMIT`)
     * Request timeout 30 s -> `408`
-    * Maximum body size 1 MiB -> `413`
+    * Maximum body size 1 MiB -> `413` (the design routes have their own limits: 256 KiB per design,
+      2 MiB per image; see the `Design` tag)
     * CORS: allowed methods GET, POST, PATCH, PUT, DELETE; headers `Authorization`,
-      `Content-Type`, `x-access-token`
+      `Content-Type`, `If-Match`, `If-None-Match`, `x-access-token`; exposed response headers `ETag`, `Retry-After`
     * Response headers: `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
       `Referrer-Policy: strict-origin-when-cross-origin`,
       `Content-Security-Policy: default-src 'none'`, `Cache-Control: no-store`
@@ -63,6 +64,9 @@ info:
     * At most **255 audit log entries per team**. Every update, cancellation and resend of the verification mail
       writes an entry; once the log is full these operations are rejected with `409`
       (`Audit log of team ... is full (255 entries); the team can no longer be modified`).
+    * **Designs:** at most 8 designs per project (`400` beyond, like the other limits), 60 elements and 60 image
+      entries per design, at most 12 uploaded images (2 MiB each, 10 MiB in total per project), design JSON at most
+      256 KiB (see the `Design` tag).
     * These limits keep every pagination counter within the `u8` range.
       Counts are saturated (never wrapped) and offsets are computed in 64 bit.
 
@@ -93,7 +97,7 @@ info:
     * Timestamps are ISO-8601 / RFC 3339 in UTC, times of day are `HH:MM` (00:00-23:59).
     * IDs are UUIDs.
 servers:
-  - url: http://192.168.178.60:3000
+  - url: http://localhost:3000
     description: Local development (default `ADDR=0.0.0.0:3000`)
 tags:
   - name: Health
@@ -111,9 +115,13 @@ tags:
   - name: Sharing
     description: Share configuration of a project
   - name: Plan
-    description: Plan storage, plan configuration and route emails
+    description: Plan storage and route emails
+  - name: Design
+    description: Schedule designs ("Laufzettel") and their uploaded images, stored per project
   - name: Audit Log
     description: Change log of teams
+  - name: Privacy
+    description: Data subject rights of the organiser account (export, erasure)
 security:
   - bearerAuth: []
 paths:
@@ -267,13 +275,13 @@ paths:
       operationId: deleteProject
       summary: Delete a project
       description: |
-        Deletes the project row with `id = project_id AND user_id = <sub>`.
+        Deletes the project with everything that belongs to it, in one transaction: teams (with their notes),
+        courses, share configuration, plan, **designs and uploaded design images**, the start/end points, the
+        addresses of points and teams, and the participant data without a foreign key (audit entries and queued or
+        sent emails of the project's teams, which contain recipient addresses).
 
         **Error scenarios**
         * project does not exist or belongs to another user -> `404`
-        * If rows still reference the project and the schema does not cascade, the foreign key fails -> `500`.
-          The repository only deletes the project row; whether start/end points, plan, teams, courses etc.
-          are removed through `ON DELETE CASCADE` depends on the migrations (not part of the analyzed upload).
       responses:
         '200': { description: 'Project deleted. Empty body.' }
         '400': { $ref: '#/components/responses/BadRequest' }
@@ -717,7 +725,9 @@ paths:
         1. Lock the team by token/project/team id -> `404` (`No team found for the given access token`).
         2. Canceled -> `409`. Audit log full (255 entries) -> `409`.
         3. Load the share configuration -> `404` if none exists.
-        4. `require_email_verification` is active and the email is not confirmed yet -> `400` (`Team is not verified`).
+        4. (An unconfirmed email address does **not** block the update: a wrong address must be correctable.
+           `require_email_verification` only means that the organiser may not admit the team without it.
+           Changing the address resets the confirmation and sends a new invitation with a new secret.)
         5. `edit_deadline` passed -> `400`. The message is `Registration deadline for project ... exceeded: <time>`
            (the code uses the same error for both deadlines).
         6. Required fields (`required_fields`) missing -> `400`.
@@ -759,8 +769,8 @@ paths:
         Deletes the team if it belongs to a project of the user and marks the project's plan as stale.
         Both in one transaction. **No** emails are sent.
         Unlike `cancel`, deletion is final and possible in any status.
-        Whether dependent data (notes, audit entries, plan assignments) is removed through `ON DELETE CASCADE`
-        cannot be derived from the code (migrations missing); on a foreign key conflict the result is `500`.
+        The team's notes, its address and its queued/sent emails are deleted with it. The audit entries of the team
+        are kept on purpose (they are only deleted together with the whole project).
 
         **Error scenarios:** team not found/foreign -> `404`. Not idempotent.
       responses:
@@ -816,16 +826,20 @@ paths:
       operationId: verifyTeamEmail
       summary: Confirm the email address of a team
       description: |
-        Sets `email_verified_at` of the team to the current time. Deliberately a `POST` instead of a `GET` so that
-        mail scanners do not trigger the link. Authentication only via `x-access-token`
-        (a JWT is **not** evaluated here).
+        Confirms the email address. Needs **both** the team's access token (`x-access-token`) **and** the
+        `secret` of the confirmation link in the invitation mail. The secret is generated by the server, exists
+        only in that mail (never in an API response) and only its SHA-256 hash is stored; the team link the
+        guest keeps (token only) can not confirm the address. Deliberately a `POST` instead of a `GET` so that
+        mail scanners do not trigger the link. A JWT is **not** evaluated here.
 
-        **Behavior:** a single `UPDATE ... WHERE id AND project_id AND access_token`. It is **not** checked whether
-        an email address is stored, whether the team is canceled or whether it was already confirmed;
-        repeated calls overwrite the timestamp (`200`).
+        **Behavior:** the secret is compared in constant time and is valid once: after a successful call it is
+        deleted. Every invitation mail (also a resent one, or one after the address was changed) carries a NEW
+        secret and invalidates the previous one. Confirming an already confirmed team is a no-op (`200`). A
+        confirmation is recorded in the team's history (`email_verified`).
 
-        **Error scenarios:** header missing -> `400` (`Missing required header: x-access-token`);
-        unknown token/team/project combination -> `404` (`No team found for the given access token`).
+        **Error scenarios:** header missing -> `400` (`Missing required header: x-access-token`); body invalid
+        -> `400`/`422`; unknown token/team/project combination -> `404`; canceled team -> `409`; wrong, used
+        or replaced secret -> `403`.
       security:
         - teamAccessToken: []
       parameters:
@@ -833,10 +847,22 @@ paths:
           in: header
           required: true
           schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [secret]
+              properties:
+                secret: { type: string, minLength: 1, maxLength: 100, description: 'The `verify=` part of the confirmation link.' }
       responses:
-        '200': { description: 'Email marked as confirmed. Empty body.' }
+        '200': { description: 'Email confirmed. Empty body.' }
         '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '409': { description: 'The team has canceled.' }
+        '429': { description: 'Too many requests (stricter limit for this route).' }
         '500': { $ref: '#/components/responses/InternalError' }
   /project/{project_id}/team/{team_id}/cancel:
     parameters:
@@ -1006,6 +1032,57 @@ paths:
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /project/{project_id}/share_team_config/public:
+    parameters:
+      - $ref: '#/components/parameters/ProjectId'
+    get:
+      tags: [Sharing]
+      operationId: getPublicShareTeamConfig
+      summary: Registration settings for the share link page (no authentication)
+      description: |
+        **Public, read-only.** Returns what the registration page behind a share link needs: project name,
+        invitation text, allowed and required fields, `max_teams`, deadlines, whether the email must be verified, and two facts the pages explain themselves with (`registration_full`, `plan_published`).
+        Also used by the team page behind the participant's personal link (`edit_deadline`, review notices).
+        The organiser's notification settings (`notify_admin_*`) are **not** part of the response.
+
+        The project id in the link acts as the shared secret (random UUID); the same id already allows
+        `POST /project/{project_id}/team/{team_id}`.
+
+        **Error scenarios:** project not found -> `404`; the project has no share configuration -> `404`.
+      security:
+        - {}
+      responses:
+        '200':
+          description: Public registration settings.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [project_name, invite_text, require_email_verification, default_needs_check, allowed_fields, required_fields, review_trigger_fields, registration_full, plan_published, created]
+                properties:
+                  project_name: { type: string }
+                  invite_text: { type: string }
+                  require_email_verification: { type: boolean }
+                  default_needs_check: { type: boolean }
+                  allowed_fields:
+                    type: array
+                    description: What a guest may enter (name and address are always asked). Only these are shown and stored.
+                    items: { type: string, enum: [mail, phone, members, diets] }
+                  required_fields:
+                    type: array
+                    description: What a guest has to enter (subset of `allowed_fields`).
+                    items: { type: string, enum: [mail, phone, members, diets] }
+                  max_teams: { type: integer, nullable: true }
+                  registration_deadline: { type: string, format: date-time, nullable: true }
+                  edit_deadline: { type: string, format: date-time, nullable: true }
+                  review_trigger_fields:
+                    type: array
+                    items: { type: string, enum: [mail, phone, members, diets] }
+                  registration_full: { type: boolean, description: '`max_teams` is reached (canceled teams do not count): no registration is possible. The number of registrations is not public.' }
+                  plan_published: { type: boolean, description: 'The organiser has chosen a design, so teams may see their plan.' }
+                  created: { type: string, format: date-time }
         '404': { $ref: '#/components/responses/NotFound' }
         '500': { $ref: '#/components/responses/InternalError' }
   /project/{project_id}/share_team_config:
@@ -1238,67 +1315,6 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
         '500': { $ref: '#/components/responses/InternalError' }
-  /project/{project_id}/plan_config:
-    parameters:
-      - $ref: '#/components/parameters/ProjectId'
-    get:
-      tags: [Plan]
-      operationId: getPlanConfig
-      summary: Read the plan configuration
-      description: |
-        Returns the display/access configuration of the plan (title, description, date, language, access types).
-        The configuration has the same id as the project.
-
-        **Error scenarios:** no configuration or project unknown/foreign -> `404`
-        (`Plan configuration in project ... not found`).
-      responses:
-        '200':
-          description: Plan configuration.
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/PlanConfig' }
-        '400': { $ref: '#/components/responses/BadRequest' }
-        '401': { $ref: '#/components/responses/Unauthorized' }
-        '403': { $ref: '#/components/responses/Forbidden' }
-        '404': { $ref: '#/components/responses/NotFound' }
-        '500': { $ref: '#/components/responses/InternalError' }
-    patch:
-      tags: [Plan]
-      operationId: upsertPlanConfig
-      summary: Save the plan configuration (upsert)
-      description: |
-        Creates the configuration or replaces it completely (all fields required). The project check is part of the
-        SQL statement (`INSERT ... SELECT ... FROM project WHERE id AND user_id`).
-
-        **Error scenarios:** validation (`title` 1-200, `description` max. 2,000, at most 2 `access` entries,
-        invalid date/language) -> `400`; project unknown/foreign -> `404` (`Project with id ... not found`).
-        Duplicate `access` entries are not rejected.
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: { $ref: '#/components/schemas/PlanConfig' }
-      responses:
-        '200': { description: 'Configuration saved. Empty body.' }
-        '400': { $ref: '#/components/responses/BadRequest' }
-        '401': { $ref: '#/components/responses/Unauthorized' }
-        '403': { $ref: '#/components/responses/Forbidden' }
-        '404': { $ref: '#/components/responses/NotFound' }
-        '500': { $ref: '#/components/responses/InternalError' }
-    delete:
-      tags: [Plan]
-      operationId: deletePlanConfig
-      summary: Delete the plan configuration
-      description: |
-        **Error scenarios:** no configuration or project unknown/foreign -> `404`
-        (`Plan configuration in project ... not found`). Not idempotent.
-      responses:
-        '200': { description: 'Configuration deleted. Empty body.' }
-        '400': { $ref: '#/components/responses/BadRequest' }
-        '401': { $ref: '#/components/responses/Unauthorized' }
-        '403': { $ref: '#/components/responses/Forbidden' }
-        '404': { $ref: '#/components/responses/NotFound' }
-        '500': { $ref: '#/components/responses/InternalError' }
   /project/{project_id}/team/{team_id}/plan:
     parameters:
       - $ref: '#/components/parameters/ProjectId'
@@ -1321,12 +1337,14 @@ paths:
           (then the `HostDTO` is the team itself), in the order of the plan list.
         * `host_guest`: guests of the hosting where the team is the host. If the team hosts **several** courses, only
           the guest list of the **last** hosting is returned.
-        * Canceled teams are not filtered out.
+        * A **canceled** team that authenticates with its `x-access-token` gets no plan any more: `409`
+          (`Team has canceled its participation; no data is available`). The project owner (JWT) still sees it.
 
         **Error scenarios:**
         * invalid bearer token -> `401`; valid token without the `user` permission -> `403`
         * neither bearer token nor `x-access-token` -> `400`
         * admin: team not found/foreign -> `404`; token: wrong combination -> `404`
+        * token of a canceled team -> `409`
         * no plan exists -> `404` (`Plan in project ... with user id NONE|<sub> not found`)
         * plan is stale (`stale_at` set) -> `409` (`Plan for project ... is stale ...`). The plan must first be saved
           again via `PATCH .../plan` or confirmed via `POST .../plan/confirm`.
@@ -1347,6 +1365,378 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /project/{project_id}/designs:
+    parameters:
+      - $ref: '#/components/parameters/ProjectId'
+    get:
+      tags: [Design]
+      operationId: listDesigns
+      summary: List the designs of a project (owner)
+      description: |
+        Returns the designs of the project without any design content or image data, plus the id of the active design
+        (or `null`). At most 8 designs exist per project, so the list is not paginated.
+        Project unknown/foreign -> `404`.
+      responses:
+        '200':
+          description: Designs of the project.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DesignList' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /project/{project_id}/design/{design_id}:
+    parameters:
+      - $ref: '#/components/parameters/ProjectId'
+      - $ref: '#/components/parameters/DesignId'
+    post:
+      tags: [Design]
+      operationId: createDesign
+      summary: Create a design (owner)
+      description: |
+        Like all create endpoints the **id is chosen by the client** (UUID in the path) and the answer is `200` with
+        an empty body. A design starts with revision 1 (`ETag: "1"` on the next `GET`).
+
+        The body is size-limited **before** it is read (256 KiB), checked for duplicate keys and nesting depth, parsed
+        strictly (unknown fields are rejected, `kind.type` must be `text`, `image` or `shape`) and validated against
+        every rule of the `Design` schema. Text is stored as opaque plain text and returned unchanged; the server never
+        interprets placeholders and never produces HTML.
+
+        **Limits:** 8 designs per project, 60 elements, 60 image entries (at most 12 uploads), names 60 characters,
+        text 2,000 characters; `Content-Type` must be `application/json`.
+
+        **Error scenarios:** broken JSON/UTF-8 -> `400`; wrong content type -> `415`; body > 256 KiB -> `413`;
+        any rule violation (the message names the field, never the value), an uploaded image that does not exist in this
+        project -> `422`; the id is already used in this project -> `409`; 8 designs already -> `400`;
+        write rate limit -> `429`; project unknown/foreign -> `404`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Design' }
+      responses:
+        '200': { description: Design created. Empty body. }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/InternalError' }
+    get:
+      tags: [Design]
+      operationId: getDesign
+      summary: Read a complete design (owner)
+      description: |
+        Returns the design in the wire format (no design id in the body). For uploaded images the read-only fields
+        `content_type`, `width`, `height`, `bytes` and `sha256` are added to the `images` entry. The `ETag` is the
+        revision (`"<n>"`) and has to be sent as `If-Match` when the design is replaced. `If-None-Match` is supported
+        (`304`).
+
+        Headers: `Content-Type: application/json; charset=utf-8`, `X-Content-Type-Options: nosniff`,
+        `Cache-Control: private, no-cache`, `Vary: Authorization, X-Access-Token`.
+      responses:
+        '200':
+          description: The design.
+          headers:
+            ETag: { description: 'Revision, e.g. `"3"`.', schema: { type: string } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Design' }
+        '304': { description: Not modified. }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
+    patch:
+      tags: [Design]
+      operationId: updateDesign
+      summary: Replace a design (owner, optimistic locking)
+      description: |
+        Replaces the whole design (like the other `PATCH` endpoints the full body is sent). **`If-Match` is
+        mandatory** and must be the strong ETag `"<revision>"` from the last read: without it `428` (checked before the
+        body is read), with a stale or malformed value (`*` and weak ETags included) `412`. There is no
+        "last write wins". Design, image references and the removal of images that are no longer referenced happen in
+        one transaction; images that were removed from this design and are not used by another design are deleted
+        immediately.
+
+        All rules of `POST` apply. Read-only image fields in the body are accepted and ignored. The new revision is
+        returned as `ETag`; the body is empty.
+      parameters:
+        - name: If-Match
+          in: header
+          required: true
+          schema: { type: string, example: '"3"' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Design' }
+      responses:
+        '200':
+          description: Design replaced. Empty body.
+          headers:
+            ETag: { description: New revision, schema: { type: string } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '412': { $ref: '#/components/responses/PreconditionFailed' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+        '428': { $ref: '#/components/responses/PreconditionRequired' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/InternalError' }
+    delete:
+      tags: [Design]
+      operationId: deleteDesign
+      summary: Delete a design (owner)
+      description: |
+        Deleting the active design makes `active` `null`. Images that were only used by this design are deleted
+        with it. Not idempotent (`404` the second time).
+      responses:
+        '200': { description: Design deleted. Empty body. }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /project/{project_id}/active_design:
+    parameters:
+      - $ref: '#/components/parameters/ProjectId'
+    patch:
+      tags: [Design]
+      operationId: setActiveDesign
+      summary: Set or clear the active design (owner)
+      description: |
+        The active design is the only one that participants can see. `{"design_id": null}` clears it. The key
+        `design_id` is required. Setting does not change the revision of any design.
+
+        **Error scenarios:** design not found in this project -> `404`; missing/extra/mistyped fields and broken
+        JSON -> `400` (like every other body validated by `ValidatedJson`); write rate limit -> `429`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ActiveDesignRequest' }
+      responses:
+        '200': { description: Active design changed. Empty body. }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /project/{project_id}/design_image/{image_id}:
+    parameters:
+      - $ref: '#/components/parameters/ProjectId'
+      - $ref: '#/components/parameters/DesignImageId'
+    post:
+      tags: [Design]
+      operationId: uploadDesignImage
+      summary: Upload an image (owner)
+      description: |
+        The body is the **raw image** (not JSON, not base64); the client chooses `image_id`. Accepted: PNG, JPEG,
+        WebP, at most 2 MiB (`413` beyond), at most 4096 px per side and 16 megapixels. SVG, HTML, PDF, GIF, ICO, TIFF,
+        HEIC, animated images and everything else -> `415`. Undecodable/truncated files, empty bodies, too large
+        dimensions -> `422`.
+
+        The type is determined from the bytes only; the client's `Content-Type` and any file name are ignored.
+        The image is decoded and **written anew** (PNG, or JPEG for JPEG input; WebP becomes PNG). This removes EXIF
+        (GPS, device data, timestamps), ICC profiles, comments and appended data; the EXIF orientation is applied to
+        the pixels first. Only the re-encoded result is stored and `sha256` is computed over it.
+
+        **Idempotent:** the same `image_id` with the same bytes -> `200` with the same response again; the same
+        `image_id` with different bytes -> `409`. (Compared by the hash of the uploaded bytes.) The same id in another
+        project is independent.
+
+        **Quotas per project:** 12 uploaded images and 10 MiB of stored (re-encoded) bytes -> `400` beyond. Uploads
+        that no design references are deleted after 24 hours. Rate limit: 20 uploads/min per project and 60/min per
+        user, per pod (`429` with `Retry-After`; also when the pod is busy decoding other images).
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema: { type: string, format: binary }
+          image/png:
+            schema: { type: string, format: binary }
+          image/jpeg:
+            schema: { type: string, format: binary }
+          image/webp:
+            schema: { type: string, format: binary }
+      responses:
+        '200':
+          description: Image stored (or the same upload repeated).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DesignImageMeta' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/InternalError' }
+    get:
+      tags: [Design]
+      operationId: getDesignImage
+      summary: Fetch an image of the project (owner)
+      description: |
+        Returns the stored (re-encoded) bytes. Headers set by the server: `Content-Type` (`image/png` or `image/jpeg`),
+        `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`,
+        `Content-Disposition: inline` (no file name), `Cache-Control: private, max-age=31536000, immutable`,
+        `Cross-Origin-Resource-Policy: same-site`, `ETag: "<sha256>"`. The client loads images with `fetch` and
+        its auth header (CORS), since `<img src>` cannot send headers.
+      responses:
+        '200':
+          description: The image.
+          content:
+            image/png: { schema: { type: string, format: binary } }
+            image/jpeg: { schema: { type: string, format: binary } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
+    delete:
+      tags: [Design]
+      operationId: deleteDesignImage
+      summary: Delete an image (owner)
+      description: |
+        Only allowed while no design references the image (`409` otherwise). Not idempotent.
+      responses:
+        '200': { description: Image deleted. Empty body. }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /project/{project_id}/team/{team_id}/design:
+    parameters:
+      - $ref: '#/components/parameters/ProjectId'
+      - $ref: '#/components/parameters/TeamId'
+    get:
+      tags: [Design]
+      operationId: getTeamDesign
+      summary: The active design (participant, read only)
+      description: |
+        Returns the **active** design of the project in the wire format with image metadata, and nothing else: no
+        design id, revision, timestamps or owner data; no drafts, no other designs.
+
+        **Authentication (one of the two):** `x-access-token` of this team (participant; **never** in the URL, a token
+        in the query string is ignored and answered with `400`), or the owner's bearer JWT (preview). A bearer token
+        that is present but invalid -> `401`. The `ETag` is an opaque validator; `If-None-Match` is supported (`304`).
+        `Cache-Control: private, no-cache`.
+
+        **Error scenarios:** neither JWT nor token -> `400`; wrong token, team of another project, unknown team
+        (indistinguishable) -> `404`; no active design -> `404`; **canceled team** -> `409`
+        (`Team has canceled its participation; no data is available`).
+      security:
+        - bearerAuth: []
+        - teamAccessToken: []
+      parameters:
+        - $ref: '#/components/parameters/AccessTokenHeader'
+      responses:
+        '200':
+          description: The active design.
+          headers:
+            ETag: { schema: { type: string } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Design' }
+        '304': { description: Not modified. }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /project/{project_id}/team/{team_id}/design/images/{image_id}:
+    parameters:
+      - $ref: '#/components/parameters/ProjectId'
+      - $ref: '#/components/parameters/TeamId'
+      - $ref: '#/components/parameters/DesignImageId'
+    get:
+      tags: [Design]
+      operationId: getTeamDesignImage
+      summary: An image of the active design (participant, read only)
+      description: |
+        Only images that the **active** design references are reachable (`404` for everything else, including images
+        that only a draft uses). Authentication, error scenarios and response headers as for the design and the
+        owner's image endpoint.
+      security:
+        - bearerAuth: []
+        - teamAccessToken: []
+      parameters:
+        - $ref: '#/components/parameters/AccessTokenHeader'
+      responses:
+        '200':
+          description: The image.
+          content:
+            image/png: { schema: { type: string, format: binary } }
+            image/jpeg: { schema: { type: string, format: binary } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /me/export:
+    get:
+      tags: [Privacy]
+      operationId: exportAccountData
+      summary: Export all data stored about the logged-in user (Art. 15, 20 GDPR)
+      description: |
+        Returns one JSON document (as a download) with all projects of the user: metadata, start/end point, courses,
+        registration configuration, plan, and all teams with their notes and audit entries. The secret access tokens
+        of the teams are **not** part of the export (they are credentials, not data about a person). Uploaded images
+        of designs are available through the design image endpoints.
+
+        The export is a consistent snapshot (one read-only transaction).
+      responses:
+        '200':
+          description: 'JSON document, sent as a download (header `Content-Disposition` = attachment).'
+          content:
+            application/json:
+              schema: { type: object }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /me:
+    delete:
+      tags: [Privacy]
+      operationId: eraseAccountData
+      summary: Delete all projects of the logged-in user (Art. 17 GDPR)
+      description: |
+        Deletes every project of the user with everything that belongs to it (teams, notes, addresses, audit entries,
+        queued mails, plan, designs, images). Each project is deleted in its own transaction; repeating the call is
+        safe and returns `deleted_projects: 0` when nothing is left.
+
+        Requires `?confirm=true` (protection against accidental calls). The identity at the auth server is not touched.
+      parameters:
+        - name: confirm
+          in: query
+          required: true
+          schema: { type: boolean }
+      responses:
+        '200':
+          description: Number of deleted projects.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  deleted_projects: { type: integer, format: int64 }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '500': { $ref: '#/components/responses/InternalError' }
 components:
   securitySchemes:
@@ -1382,6 +1772,18 @@ components:
       in: path
       required: true
       description: ID of the team. An invalid UUID results in `400` (plain text).
+      schema: { type: string, format: uuid }
+    DesignId:
+      name: design_id
+      in: path
+      required: true
+      description: ID of the design (assigned by the server). An invalid UUID results in `400` (plain text).
+      schema: { type: string, format: uuid }
+    DesignImageId:
+      name: image_id
+      in: path
+      required: true
+      description: ID of the image (a UUID chosen by the client for uploads). An invalid UUID results in `400` (plain text).
       schema: { type: string, format: uuid }
   responses:
     BadRequest:
@@ -1432,13 +1834,40 @@ components:
     RequestTimeout:
       description: The request exceeded the 30 second limit.
     PayloadTooLarge:
-      description: Request body larger than 1 MiB.
+      description: |
+        Request body larger than the limit of the route (1 MiB; design routes: 256 KiB per design, 2 MiB per image).
+        The design routes answer with `{"error": ...}`.
     TooManyRequests:
-      description: Per-IP rate limit exceeded (5 req/s, burst 20).
+      description: |
+        Rate limit exceeded: per IP (5 req/s, burst 20) for all routes; additionally per project and per user and
+        minute for the design write and upload routes (counted in the memory of each pod). Always with `Retry-After`.
       headers:
         Retry-After:
           description: Seconds until the next request is allowed.
           schema: { type: integer }
+    Unprocessable:
+      description: |
+        The body is valid JSON/an image but violates a rule (limit, range, forbidden character, invalid color,
+        unknown field, duplicate key, wrong `version`, unresolved reference, undecodable or too large image).
+        The message names the field, never the offending value.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    UnsupportedMediaType:
+      description: Wrong `Content-Type` for a JSON body, or an upload that is not a PNG, JPEG or WebP (or is animated).
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    PreconditionFailed:
+      description: '`If-Match` does not match the current revision (the design was changed in the meantime).'
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    PreconditionRequired:
+      description: The `If-Match` header is missing.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
   schemas:
     Error:
       type: object
@@ -1585,11 +2014,20 @@ components:
         invite_text: { type: string, minLength: 1, maxLength: 5000, description: 'Invitation text for the public registration page.' }
         require_email_verification: { type: boolean, description: 'Teams must confirm their email address via a link.' }
         default_needs_check: { type: boolean, description: 'Newly registered teams are marked as "review" by default.' }
+        allowed_fields:
+          type: array
+          maxItems: 4
+          items: { $ref: '#/components/schemas/RequiredField' }
+          description: |
+            What a guest may enter (a). Optional for older clients: missing means "what is required". Guests can not
+            set or change a detail that is not allowed (`400`). Name and address are always asked.
         required_fields:
           type: array
           maxItems: 4
           items: { $ref: '#/components/schemas/RequiredField' }
-          description: Required fields on team registration (empty allowed, no duplicate check).
+          description: |
+            What a guest has to enter (b). Must be a subset of `allowed_fields`; with `require_email_verification`
+            it must contain `mail` (otherwise `400`).
         max_teams: { type: integer, minimum: 1, maximum: 128, nullable: true, description: 'Maximum number of teams for participants; `null` = only the global limit of 255 applies.' }
         registration_deadline: { type: string, format: date-time, nullable: true, description: 'Registration deadline for new teams.' }
         edit_deadline: { type: string, format: date-time, nullable: true, description: 'Deadline until which teams may edit or cancel themselves.' }
@@ -1634,7 +2072,7 @@ components:
         address: { $ref: '#/components/schemas/Address' }
         mail: { type: string, format: email, nullable: true }
         phone: { type: string, maxLength: 50, nullable: true }
-        members: { type: integer, format: int32, minimum: 1, maximum: 10000, nullable: true }
+        members: { type: integer, format: int32, minimum: 1, maximum: 255, nullable: true }
         diets: { type: string, maxLength: 500, nullable: true }
     TeamUpdate:
       type: object
@@ -1651,7 +2089,7 @@ components:
         address: { $ref: '#/components/schemas/Address' }
         mail: { type: string, format: email, nullable: true }
         phone: { type: string, maxLength: 50, nullable: true }
-        members: { type: integer, format: int32, minimum: 1, maximum: 10000, nullable: true }
+        members: { type: integer, format: int32, minimum: 1, maximum: 255, nullable: true }
         diets: { type: string, maxLength: 500, nullable: true }
     TeamCancel:
       type: object
@@ -1768,19 +2206,172 @@ components:
         hosting_list:
           type: array
           items: { $ref: '#/components/schemas/Hosting' }
-    PlanConfig:
+    DesignHexColor:
+      type: string
+      maxLength: 40
+      description: |
+        Strictly parsed CSS color: `#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`, `rgb(r, g, b)` (0-255),
+        `rgba(r, g, b, a)` (a 0-1) or `transparent`. Nothing else (no names, no functions such as `url(`, `var(`,
+        `calc(`), no characters that could leave a CSS declaration.
+      example: '#5B3F2E'
+    DesignText:
       type: object
-      required: [access, title, description, date, language]
+      required: [type, text, font, size, color, bold, italic, uppercase, align, valign, line_height, letter_spacing, missing, icon_tint, shrink, block_gap]
+      additionalProperties: false
       properties:
-        access:
+        type: { type: string, enum: [text] }
+        text: { type: string, maxLength: 2000, description: 'Opaque plain text (placeholders and mini markup are handled by the client only). No control characters except `\n`, no bidi controls.' }
+        font: { type: string, enum: [inter, archivo_black, bebas, playfair, pacifico, chewy, gluten] }
+        size: { type: number, minimum: 0.5, maximum: 60 }
+        color: { $ref: '#/components/schemas/DesignHexColor' }
+        bold: { type: boolean }
+        italic: { type: boolean }
+        uppercase: { type: boolean }
+        align: { type: string, enum: [left, center, right] }
+        valign: { type: string, enum: [top, middle, bottom] }
+        line_height: { type: number, minimum: 0.7, maximum: 3 }
+        letter_spacing: { type: number, minimum: -10, maximum: 50 }
+        missing:
+          description: '`"hide"`, `"empty"` or `{"text": "<up to 40 characters>"}`.'
+          oneOf:
+            - { type: string, enum: [hide, empty] }
+            - type: object
+              required: [text]
+              additionalProperties: false
+              properties:
+                text: { type: string, maxLength: 40 }
+        icon_tint: { type: string, enum: [orange, dark, light] }
+        shrink: { type: boolean }
+        block_gap: { type: number, minimum: 0, maximum: 5 }
+    DesignImageElement:
+      type: object
+      required: [type, image, fit, radius]
+      additionalProperties: false
+      properties:
+        type: { type: string, enum: [image] }
+        image: { type: string, format: uuid, description: Id of an entry of `images`. }
+        fit: { type: string, enum: [cover, contain] }
+        radius: { type: number, minimum: 0, maximum: 50 }
+    DesignShape:
+      type: object
+      required: [type, fill, radius, border_color, border_width]
+      additionalProperties: false
+      properties:
+        type: { type: string, enum: [shape] }
+        fill: { $ref: '#/components/schemas/DesignHexColor' }
+        radius: { type: number, minimum: 0, maximum: 50 }
+        border_color: { $ref: '#/components/schemas/DesignHexColor' }
+        border_width: { type: number, minimum: 0, maximum: 20 }
+    DesignElement:
+      type: object
+      required: [id, name, x, y, w, h, rotation, opacity, visible, kind]
+      additionalProperties: false
+      properties:
+        id: { type: string, format: uuid, description: Unique within the design. }
+        name: { type: string, maxLength: 60 }
+        x: { type: number, minimum: -100, maximum: 200 }
+        y: { type: number, minimum: -100, maximum: 200 }
+        w: { type: number, minimum: 0.1, maximum: 300 }
+        h: { type: number, minimum: 0.1, maximum: 300 }
+        rotation: { type: number, minimum: -360, maximum: 360 }
+        opacity: { type: number, minimum: 0, maximum: 1 }
+        visible: { type: boolean }
+        show_if: { type: string, nullable: true, pattern: '^[a-z0-9_]{1,40}$' }
+        kind:
+          oneOf:
+            - $ref: '#/components/schemas/DesignText'
+            - $ref: '#/components/schemas/DesignImageElement'
+            - $ref: '#/components/schemas/DesignShape'
+          discriminator: { propertyName: type }
+    DesignImageSource:
+      oneOf:
+        - type: object
+          required: [type, key]
+          additionalProperties: false
+          properties:
+            type: { type: string, enum: [builtin] }
+            key:
+              type: string
+              description: Key of a graphic bundled with the client (allowlist, never resolved by the server).
+              enum: [pot, spatula, carrot, cake, leaf, herb, cocktail, pizza, wine_glass, spaghetti, chef_hat, fork_spoon, sparkle, burst_left, burst_right, squiggle_arrow, icon_person, icon_mail, icon_phone, icon_pin, icon_warning, icon_person_dark, icon_mail_dark, icon_phone_dark, icon_pin_dark, icon_warning_dark, icon_person_light, icon_mail_light, icon_phone_light, icon_pin_light, icon_warning_light]
+        - type: object
+          required: [type]
+          additionalProperties: false
+          properties:
+            type: { type: string, enum: [upload] }
+      discriminator: { propertyName: type }
+    DesignImageEntry:
+      type: object
+      required: [id, name, source]
+      additionalProperties: false
+      description: |
+        For `upload` the `id` is an uploaded image of **this project**. In responses the server adds the read-only
+        fields; they are accepted and ignored when sent back.
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string, maxLength: 60, description: Display text only, never used as a path. }
+        source: { $ref: '#/components/schemas/DesignImageSource' }
+        content_type: { type: string, enum: [image/png, image/jpeg], readOnly: true }
+        width: { type: integer, readOnly: true }
+        height: { type: integer, readOnly: true }
+        bytes: { type: integer, readOnly: true }
+        sha256: { type: string, readOnly: true }
+    Design:
+      type: object
+      required: [version, name, ratio, background_color, elements, images]
+      additionalProperties: false
+      description: |
+        Schedule design. Unknown fields, duplicate keys and numbers that are not finite are rejected (`422`).
+        Coordinates are percentages of the sheet; `ratio` = height / width. At most 60 elements, 60 image entries
+        (12 uploads).
+      properties:
+        version: { type: integer, enum: [1] }
+        name: { type: string, minLength: 1, maxLength: 60 }
+        ratio: { type: number, minimum: 0.3, maximum: 3 }
+        background_color: { $ref: '#/components/schemas/DesignHexColor' }
+        background_image: { type: string, format: uuid, nullable: true, description: Must be an entry of `images`. }
+        elements:
           type: array
-          maxItems: 2
-          items: { type: string, enum: [link, account] }
-          description: Access types for the plan (via link and/or with account). Empty is allowed.
-        title: { type: string, minLength: 1, maxLength: 200 }
-        description: { type: string, maxLength: 2000, description: 'Required field but may be empty.' }
-        date: { type: string, format: date, example: '2026-11-21' }
-        language: { type: string, enum: [deu, eng] }
+          maxItems: 60
+          items: { $ref: '#/components/schemas/DesignElement' }
+        images:
+          type: array
+          maxItems: 60
+          items: { $ref: '#/components/schemas/DesignImageEntry' }
+    DesignSummary:
+      type: object
+      required: [id, name, ratio, revision, updated_at, approx_bytes]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        ratio: { type: number }
+        revision: { type: integer, format: int64 }
+        updated_at: { type: string, format: date-time }
+        approx_bytes: { type: integer }
+    DesignList:
+      type: object
+      required: [active, data]
+      properties:
+        active: { type: string, format: uuid, nullable: true }
+        data:
+          type: array
+          items: { $ref: '#/components/schemas/DesignSummary' }
+    ActiveDesignRequest:
+      type: object
+      required: [design_id]
+      additionalProperties: false
+      properties:
+        design_id: { type: string, format: uuid, nullable: true }
+    DesignImageMeta:
+      type: object
+      required: [id, content_type, width, height, bytes, sha256]
+      properties:
+        id: { type: string, format: uuid }
+        content_type: { type: string, enum: [image/png, image/jpeg] }
+        width: { type: integer }
+        height: { type: integer }
+        bytes: { type: integer, description: Size of the stored, re-encoded image. }
+        sha256: { type: string, description: Hex SHA-256 of the stored, re-encoded bytes. }
     RouteMailTrigger:
       type: object
       required: [sent_to_team_ids]

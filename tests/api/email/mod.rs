@@ -1,6 +1,5 @@
 mod admin_notification_test;
 mod invitation_test;
-mod language_test;
 mod route_update_test;
 
 use std::{thread, time::Duration, time::Instant};
@@ -50,33 +49,6 @@ pub fn create_project_with_admin_email(admin_email: &str) -> Uuid {
     project_id
 }
 
-/// Sets `plan_config.language` for a project to a specific value (the raw
-/// string, e.g. `"Deutsch"` or `"English"` — see feature MD §4.8) rather
-/// than the fixed `"eng"` used by `plan_config::patch_test`'s fixture,
-/// which isn't one of the two values the email feature actually
-/// recognizes.
-pub fn set_plan_config_language(project_id: &Uuid, language: &str) {
-    let (token, _) = get_user_1();
-    let payload = json!({
-        "title": "Test Plan Config",
-        "description": "This is a test plan config",
-        "date": "2024-01-01",
-        "language": language,
-    });
-    let (client, base_url) = get_client();
-    let res = client
-        .patch(format!(
-            "{}/project/{}/plan_config",
-            base_url, project_id
-        ))
-        .header("authorization", format!("Bearer {}", token))
-        .json(&payload)
-        .header("x-forwarded-for", "127.0.0.1")
-        .send()
-        .expect("Failed to send request");
-    assert!(res.status().is_success(), "Response: {:#?}", res);
-}
-
 /// Registers a team through an (unauthenticated) share link with a
 /// specific `mail` — needed instead of `team::self_service`'s helpers,
 /// which only toggle a fixed address on/off, not choose one. Requires an
@@ -100,6 +72,7 @@ pub fn create_self_service_team_with_mail(project_id: &Uuid, mail: &str) -> Uuid
         "mail": mail,
         "phone": "+49 12345",
         "diets": "No special diets",
+        "access_token": Uuid::new_v4().to_string(),
     });
     let (client, base_url) = get_client();
     let res = client
@@ -127,11 +100,26 @@ pub fn extract_access_token_from_body(body: &str) -> String {
         .map(|(_, rest)| rest)
         .unwrap_or_else(|| panic!("email body did not contain a #token= fragment:\n{body}"));
     after
-        .split(|c: char| c.is_whitespace() || c == '"' || c == '\'' || c == '<' || c == '>')
+        .split(|c: char| {
+            c.is_whitespace() || c == '"' || c == '\'' || c == '<' || c == '>' || c == '&'
+        })
         .next()
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| panic!("could not isolate a token after #token= in:\n{body}"))
         .to_string()
+}
+
+/// The secret of the confirmation link (`...#token=<token>&verify=<secret>`), taken out of a
+/// mail body (plain text, or HTML where `&` is written `&amp;`). `None` if the mail has no
+/// confirmation link, which is the case once the address is confirmed.
+pub fn extract_verify_secret_from_body(body: &str) -> Option<String> {
+    let (_, rest) = body.split_once("verify=")?;
+    rest.split(|c: char| {
+        c.is_whitespace() || c == '"' || c == '\'' || c == '<' || c == '>' || c == '&'
+    })
+    .next()
+    .filter(|s| !s.is_empty())
+    .map(str::to_string)
 }
 
 /// Polls Mailpit for a message to `recipient`, returning the full message

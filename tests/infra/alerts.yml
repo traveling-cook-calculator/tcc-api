@@ -1,0 +1,98 @@
+# Alerts for the tcc-api. Metric names are the ones the collector's Prometheus
+# exporter produces from the OpenTelemetry names (dots -> underscores, counters
+# get `_total`, histograms in seconds get `_seconds`).
+groups:
+  - name: tcc-api-availability
+    rules:
+      - alert: TccApiHighErrorRate
+        expr: |
+          sum(rate(http_server_request_duration_seconds_count{http_response_status_code=~"5.."}[5m]))
+            /
+          sum(rate(http_server_request_duration_seconds_count[5m])) > 0.05
+        for: 10m
+        labels: { severity: page }
+        annotations:
+          summary: "More than 5% of the requests fail with 5xx"
+          runbook: "docs/OBSERVABILITY.md#alarme"
+
+      - alert: TccApiSlow
+        expr: |
+          histogram_quantile(0.95,
+            sum by (le) (rate(http_server_request_duration_seconds_bucket{http_route!~"/health.*"}[5m]))) > 2
+        for: 10m
+        labels: { severity: warn }
+        annotations:
+          summary: "95th percentile of the latency is above 2 seconds"
+
+      - alert: TccApiDatabasePoolSaturated
+        expr: |
+          sum(db_client_connections_usage{db_client_connections_state="used"})
+            / sum(db_client_connections_max) > 0.9
+        for: 5m
+        labels: { severity: warn }
+        annotations:
+          summary: "The database connection pool is more than 90% in use (requests start to fail with 503)"
+
+      - alert: TccApiPoolTimeouts
+        expr: sum(rate(http_server_request_duration_seconds_count{http_response_status_code="503"}[5m])) > 0.1
+        for: 5m
+        labels: { severity: page }
+        annotations:
+          summary: "Requests are answered with 503: no database connection available"
+
+  - name: tcc-api-security
+    rules:
+      - alert: TccApiAuthFailureSpike
+        expr: sum(rate(tcc_auth_failures_total[5m])) > 5
+        for: 10m
+        labels: { severity: warn }
+        annotations:
+          summary: "Many rejected logins/tokens (possible token stuffing or a broken client)"
+
+      - alert: TccApiRateLimitingActive
+        expr: sum(rate(tcc_rate_limit_rejected_total[5m])) > 2
+        for: 15m
+        labels: { severity: info }
+        annotations:
+          summary: "Clients are being rate limited for a longer time (abuse or too tight limits)"
+
+      - alert: TccApiSigningKeyRefreshFailing
+        expr: sum(increase(tcc_jwks_refresh_total{outcome="error"}[30m])) > 2
+        for: 0m
+        labels: { severity: page }
+        annotations:
+          summary: "The signing keys of the auth server cannot be refreshed; after a key rotation all logins will fail"
+
+  - name: tcc-api-background
+    rules:
+      - alert: TccApiRetentionNotRunning
+        # the job runs every hour by default and is counted (also when it skips
+        # because another instance holds the lock)
+        expr: sum(increase(tcc_job_runs_total{job_name="retention"}[3h])) < 1
+        for: 0m
+        labels: { severity: page }
+        annotations:
+          summary: "The retention job did not run for 3 hours: personal data is not being deleted"
+          runbook: "docs/DATENSCHUTZ.md#betrieb"
+
+      - alert: TccApiRetentionFailing
+        expr: sum(increase(tcc_job_runs_total{job_name="retention",outcome="error"}[3h])) > 0
+        for: 0m
+        labels: { severity: page }
+        annotations:
+          summary: "The retention job fails"
+          runbook: "docs/DATENSCHUTZ.md#betrieb"
+
+      - alert: TccApiMailQueueGrowing
+        expr: max(tcc_email_queue_pending) > 100
+        for: 15m
+        labels: { severity: warn }
+        annotations:
+          summary: "More than 100 mails are waiting in the outbox (SMTP problem?)"
+
+      - alert: TccApiMailsFailing
+        expr: sum(increase(tcc_email_processed_total{outcome="failed"}[1h])) > 5
+        for: 0m
+        labels: { severity: warn }
+        annotations:
+          summary: "Mails could not be delivered (permanent failures)"

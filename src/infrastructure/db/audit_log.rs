@@ -40,6 +40,7 @@ enum AuditActionEntity {
     Canceled,
     PlanInvalidated,
     ResendVerificationMail,
+    EmailVerified,
 }
 
 impl AuditActionEntity {
@@ -50,6 +51,7 @@ impl AuditActionEntity {
             AuditActionEntity::Canceled => AuditAction::Canceled,
             AuditActionEntity::PlanInvalidated => AuditAction::PlanInvalidated,
             AuditActionEntity::ResendVerificationMail => AuditAction::ResendVerificationMail,
+            AuditActionEntity::EmailVerified => AuditAction::EmailVerified,
         }
     }
 
@@ -60,6 +62,7 @@ impl AuditActionEntity {
             AuditAction::Canceled => AuditActionEntity::Canceled,
             AuditAction::ResendVerificationMail => AuditActionEntity::ResendVerificationMail,
             AuditAction::PlanInvalidated => AuditActionEntity::PlanInvalidated,
+            AuditAction::EmailVerified => AuditActionEntity::EmailVerified,
         }
     }
 }
@@ -93,6 +96,30 @@ impl AuditLogEntity {
 }
 
 impl AuditLogRepository {
+    /// Deletes the audit entries of all teams of a project. Used when the whole
+    /// project is deleted: the entries hold participant data (old/new values of
+    /// edited fields) and have no purpose without the project. They survive the
+    /// deletion of a single team, but not of the project.
+    #[tracing::instrument(skip(self, executor))]
+    pub async fn delete_for_project<'e, E>(
+        &self,
+        executor: E,
+        project_id: &Uuid,
+    ) -> Result<u64, AppError>
+    where
+        E: sqlx::PgExecutor<'e>,
+    {
+        sqlx::query(
+            "DELETE FROM team_audit_log
+             WHERE team_id IN (SELECT id FROM team WHERE project_id = $1)",
+        )
+        .bind(project_id)
+        .execute(executor)
+        .await
+        .map_err(AppError::from)
+        .map(|r| r.rows_affected())
+    }
+
     #[tracing::instrument(skip(self, executor, changes))]
     pub async fn insert<'e, E, T: Serialize>(
         &self,

@@ -1,4 +1,5 @@
 mod delete_test;
+mod get_public_test;
 mod get_test;
 mod patch_test;
 pub mod post_team_test;

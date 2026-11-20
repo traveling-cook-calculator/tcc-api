@@ -9,6 +9,7 @@ pub enum AuditAction {
     Canceled,
     ResendVerificationMail,
     PlanInvalidated,
+    EmailVerified,
 }
 
 #[derive(Debug)]
@@ -34,6 +35,9 @@ pub struct CanceledEntry {}
 
 #[derive(Serialize, Deserialize)]
 pub struct ResendVerificationMailEntry {}
+
+#[derive(Serialize, Deserialize)]
+pub struct EmailVerifiedEntry {}
 
 pub struct AuditLog {
     pub id: Uuid,

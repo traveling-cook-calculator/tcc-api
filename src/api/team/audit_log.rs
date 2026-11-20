@@ -46,6 +46,7 @@ pub enum AuditActionDTO {
     Canceled,
     PlanInvalidated,
     ResendVerificationMail,
+    EmailVerified,
 }
 
 impl AuditActionDTO {
@@ -56,6 +57,7 @@ impl AuditActionDTO {
             AuditAction::Canceled => AuditActionDTO::Canceled,
             AuditAction::ResendVerificationMail => AuditActionDTO::ResendVerificationMail,
             AuditAction::PlanInvalidated => AuditActionDTO::PlanInvalidated,
+            AuditAction::EmailVerified => AuditActionDTO::EmailVerified,
         }
     }
 }

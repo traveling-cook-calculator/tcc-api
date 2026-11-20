@@ -4,19 +4,18 @@ use uuid::Uuid;
 
 use crate::{
     api::auth::ACCESS_TOKEN_HEADER,
-    domain::{Course, team::Team},
+    domain::{
+        Course,
+        team::{Team, TeamStatus},
+    },
     error::AppError,
     infrastructure::{
         Database,
-        db::{
-            CourseRepository,
-            plan::{PlanConfigRepository, PlanRepository},
-            team::TeamRepository,
-        },
+        db::{CourseRepository, design::DesignRepository, plan::PlanRepository, team::TeamRepository},
     },
 };
 
-pub use crate::domain::plan::{Access, Hosting, Plan, PlanConfig};
+pub use crate::domain::plan::{Hosting, Plan};
 
 pub async fn create_or_update(
     db: &mut Database,
@@ -62,7 +61,7 @@ pub async fn get_by_id(db: &Database, project_id: &Uuid, user_id: &str) -> Resul
     PlanRepository.select(&mut *tx, project_id, user_id).await
 }
 
-#[tracing::instrument(skip(db))]
+#[tracing::instrument(skip(db, access_token))]
 pub async fn get_team_plan_by_id(
     db: &Database,
     project_id: &Uuid,
@@ -77,9 +76,19 @@ pub async fn get_team_plan_by_id(
             .select(&mut *tx, team_id, project_id, user_id)
             .await?
     } else if let Some(access_token) = access_token {
-        TeamRepository
+        let team = TeamRepository
             .select_by_token(&mut *tx, project_id, team_id, access_token)
-            .await?
+            .await?;
+        // A canceled team gets no data any more, only this information.
+        if team.status == TeamStatus::Canceled {
+            return Err(AppError::team_canceled_no_data());
+        }
+        // Teams see their plan only once the organiser has chosen the design it is shown in.
+        // (The organiser's own preview, the JWT branch above, is not held back.)
+        if !DesignRepository.has_active(&mut *tx, project_id).await? {
+            return Err(AppError::no_active_design());
+        }
+        team
     } else {
         return Err(AppError::missing_header(ACCESS_TOKEN_HEADER.to_string()));
     };
@@ -124,46 +133,4 @@ pub async fn get_team_plan_by_id(
         .await?;
 
     Ok((team_list, course_list, guest_list, visitations))
-}
-
-#[tracing::instrument(skip(db))]
-pub async fn create_or_update_config(
-    db: &mut Database,
-    data: PlanConfig,
-    user_id: &str,
-) -> Result<(), AppError> {
-    let mut tx = db.pool.begin().await?;
-
-    PlanConfigRepository
-        .upsert(&mut *tx, &data, user_id)
-        .await?;
-
-    tx.commit().await?;
-    Ok(())
-}
-
-pub async fn delete_config(
-    db: &mut Database,
-    project_id: &Uuid,
-    user_id: &str,
-) -> Result<(), AppError> {
-    let mut tx = db.pool.begin().await?;
-
-    PlanConfigRepository
-        .delete(&mut *tx, project_id, user_id)
-        .await?;
-    tx.commit().await?;
-    Ok(())
-}
-
-pub async fn get_config_by_id(
-    db: &Database,
-    project_id: &Uuid,
-    user_id: &str,
-) -> Result<PlanConfig, AppError> {
-    let mut tx = db.pool.begin().await?;
-
-    PlanConfigRepository
-        .select(&mut *tx, project_id, user_id)
-        .await
 }

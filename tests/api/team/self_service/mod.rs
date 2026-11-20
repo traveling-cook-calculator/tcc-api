@@ -151,16 +151,20 @@ pub fn execute_cancel(
         .expect("Failed to send request")
 }
 
+/// `secret`: the confirmation secret from the invitation mail (the `verify=` part of its link).
 pub fn execute_verify(
     project_id: &Uuid,
     team_id: &Uuid,
     access_token: Option<&str>,
+    secret: &str,
 ) -> reqwest::blocking::Response {
     let (client, base_url) = get_client();
-    let mut request = client.post(format!(
-        "{}/project/{}/team/{}/verify",
-        base_url, project_id, team_id
-    ));
+    let mut request = client
+        .post(format!(
+            "{}/project/{}/team/{}/verify",
+            base_url, project_id, team_id
+        ))
+        .json(&json!({ "secret": secret }));
     if let Some(t) = access_token {
         request = request.header("x-access-token", t);
     }

@@ -5,7 +5,7 @@ use axum::{
     response::{IntoResponse, Json, Response},
 };
 use axum_extra::TypedHeader;
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, Utc};
 use headers::{Authorization, authorization::Bearer};
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
@@ -21,115 +21,9 @@ use crate::{
         team::get_user_id,
     },
     application::plan,
-    domain::{
-        Course,
-        plan::{Language, Plan},
-        team::Team,
-    },
+    domain::{Course, plan::Plan, team::Team},
     error::AppError,
 };
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-#[allow(dead_code)]
-pub enum AccessDTO {
-    Link,
-    Account,
-}
-
-impl AccessDTO {
-    #[allow(dead_code)]
-    pub(super) fn from_domain(field: &plan::Access) -> Self {
-        match field {
-            plan::Access::Link => AccessDTO::Link,
-            plan::Access::Account => AccessDTO::Account,
-        }
-    }
-
-    #[allow(dead_code)]
-    pub(super) fn to_domain(&self) -> plan::Access {
-        match self {
-            AccessDTO::Link => plan::Access::Link,
-            AccessDTO::Account => plan::Access::Account,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum LanguageDTO {
-    Deu,
-    Eng,
-}
-
-impl LanguageDTO {
-    fn from_domain(field: Language) -> Self {
-        match field {
-            Language::Deutsch => LanguageDTO::Deu,
-            Language::English => LanguageDTO::Eng,
-        }
-    }
-
-    fn to_domain(&self) -> Language {
-        match self {
-            LanguageDTO::Deu => Language::Deutsch,
-            LanguageDTO::Eng => Language::English,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Validate)]
-pub struct PlanConfigDTO {
-    #[validate(length(
-        min = 0,
-        max = 2,
-        message = "must contain at most one entry per access type (link or account)"
-    ))]
-    pub access: Vec<AccessDTO>,
-    #[validate(length(min = 1, max = 200, message = "must be between 1 and 200 characters"))]
-    pub title: String,
-    #[validate(length(max = 2000, message = "must be at most 2,000 characters"))]
-    pub description: String,
-    pub date: NaiveDate,
-    pub language: LanguageDTO,
-}
-
-impl PlanConfigDTO {
-    pub fn from_domain(plan_config: plan::PlanConfig) -> Self {
-        PlanConfigDTO {
-            access: plan_config
-                .access
-                .iter()
-                .map(|access| AccessDTO::from_domain(access))
-                .collect(),
-            title: plan_config.title,
-            description: plan_config.description,
-            date: plan_config.date,
-            language: LanguageDTO::from_domain(plan_config.language),
-        }
-    }
-
-    pub fn to_domain(&self, project_id: Uuid) -> plan::PlanConfig {
-        plan::PlanConfig {
-            id: project_id,
-            access: self
-                .access
-                .iter()
-                .map(|access| access.to_domain())
-                .collect(),
-            title: self.title.clone(),
-            description: self.description.clone(),
-            date: self.date,
-            language: self.language.to_domain(),
-        }
-    }
-}
-
-impl IntoResponse for PlanConfigDTO {
-    fn into_response(self) -> Response {
-        (StatusCode::OK, Json(self)).into_response()
-    }
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize, Validate)]
 pub struct HostingDTO {
@@ -354,7 +248,7 @@ pub(super) async fn get_team_plan(
     auth: Option<TypedHeader<Authorization<Bearer>>>,
     headers: HeaderMap,
 ) -> Result<TeamPlanDTO, AppError> {
-    let user_id = get_user_id(&auth, &state.auth)?;
+    let user_id = get_user_id(&auth, &state.auth).await?;
     let access_token = headers
         .get(ACCESS_TOKEN_HEADER)
         .and_then(|v| v.to_str().ok());
@@ -372,15 +266,4 @@ pub(super) async fn get_team_plan(
         TeamPlanDTO::from_domain(&team_id, team_list, course_list, guest_id_list, visitations)?;
 
     Ok(team_plan)
-}
-
-/// Get plan config
-#[tracing::instrument(skip(claims, state))]
-pub(super) async fn get_plan_config(
-    Extension(claims): Extension<Claims>,
-    State(mut state): State<AppState>,
-    Path(project_id): Path<Uuid>,
-) -> Result<PlanConfigDTO, AppError> {
-    let result = plan::get_config_by_id(&mut state.db, &project_id, &claims.sub).await?;
-    Ok(PlanConfigDTO::from_domain(result))
 }

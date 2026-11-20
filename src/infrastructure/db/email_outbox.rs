@@ -55,6 +55,7 @@ impl EmailStatusEntity {
 #[derive(Debug, Clone, FromRow)]
 struct EmailOutboxEntity {
     id: Uuid,
+    team_id: Option<Uuid>,
     recipient_email: String,
     email_type: EmailTypeEntity,
     context: serde_json::Value,
@@ -70,6 +71,7 @@ impl EmailOutboxEntity {
     fn to_domain(&self) -> EmailOutbox {
         EmailOutbox {
             id: self.id,
+            team_id: self.team_id,
             recipient_email: self.recipient_email.clone(),
             email_type: self.email_type.to_domain(),
             context: self.context.clone(),
@@ -84,10 +86,11 @@ impl EmailOutboxEntity {
 }
 
 impl EmailOutboxRepository {
-    #[tracing::instrument(skip(self, executor, context))]
+    #[tracing::instrument(skip(self, executor, context, recipient_email))]
     pub async fn insert<'e, E, T: Serialize>(
         &self,
         executor: E,
+        team_id: &Uuid,
         recipient_email: &str,
         email_type: EmailType,
         context: &T,
@@ -98,19 +101,106 @@ impl EmailOutboxRepository {
     {
         sqlx::query(
             "INSERT INTO email_outbox
-                (id,  recipient_email, email_type, context, status,
+                (id, team_id, recipient_email, email_type, context, status,
                  attempts, next_attempt_at, created_at)
-             VALUES ($1, $2, $3, $4, 'pending', 0, $5, $5)",
+             VALUES ($1, $6, $2, $3, $4, 'pending', 0, $5, $5)",
         )
         .bind(Uuid::new_v4())
         .bind(recipient_email)
         .bind(EmailTypeEntity::from_domain(email_type))
         .bind(sqlx::types::Json(context))
         .bind(time)
+        .bind(team_id)
         .execute(executor)
         .await
         .map_err(AppError::from)?;
         Ok(())
+    }
+
+    /// Number of invitation mails that were queued for this address since
+    /// `since` (case-insensitive). The registration is public: without a cap
+    /// anybody could use it to flood a third person's mailbox.
+    #[tracing::instrument(skip(self, executor, recipient_email))]
+    pub async fn count_recent_invitations<'e, E>(
+        &self,
+        executor: E,
+        recipient_email: &str,
+        since: &DateTime<Utc>,
+    ) -> Result<i64, AppError>
+    where
+        E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+    {
+        sqlx::query_scalar(
+            "SELECT count(*) FROM email_outbox
+             WHERE lower(recipient_email) = lower($1)
+               AND email_type::text = 'invitation'
+               AND created_at > $2",
+        )
+        .bind(recipient_email)
+        .bind(since)
+        .fetch_one(executor)
+        .await
+        .map_err(AppError::from)
+    }
+
+    /// Drops one row (its team is gone, nobody to write to).
+    pub async fn delete_by_id<'e, E>(&self, executor: E, id: &Uuid) -> Result<(), AppError>
+    where
+        E: sqlx::PgExecutor<'e>,
+    {
+        sqlx::query("DELETE FROM email_outbox WHERE id = $1")
+            .bind(id)
+            .execute(executor)
+            .await
+            .map_err(AppError::from)?;
+        Ok(())
+    }
+
+    /// Mails that are waiting (for the queue-depth metric).
+    pub async fn count_pending<'e, E>(&self, executor: E) -> Result<i64, AppError>
+    where
+        E: sqlx::PgExecutor<'e>,
+    {
+        sqlx::query_scalar("SELECT count(*) FROM email_outbox WHERE status = 'pending'")
+            .fetch_one(executor)
+            .await
+            .map_err(AppError::from)
+    }
+
+    /// Deletes all queued and sent mails of one team (recipient addresses are
+    /// personal data and the invitation context holds the team token).
+    #[tracing::instrument(skip(self, executor))]
+    pub async fn delete_for_team<'e, E>(&self, executor: E, team_id: &Uuid) -> Result<u64, AppError>
+    where
+        E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+    {
+        sqlx::query("DELETE FROM email_outbox WHERE team_id = $1")
+            .bind(team_id)
+            .execute(executor)
+            .await
+            .map_err(AppError::from)
+            .map(|r| r.rows_affected())
+    }
+
+    /// Deletes all mails of all teams of a project.
+    #[tracing::instrument(skip(self, executor))]
+    pub async fn delete_for_project<'e, E>(
+        &self,
+        executor: E,
+        project_id: &Uuid,
+    ) -> Result<u64, AppError>
+    where
+        E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+    {
+        sqlx::query(
+            "DELETE FROM email_outbox
+             WHERE team_id IN (SELECT id FROM team WHERE project_id = $1)",
+        )
+        .bind(project_id)
+        .execute(executor)
+        .await
+        .map_err(AppError::from)
+        .map(|r| r.rows_affected())
     }
 
     /// Claims up to `batch_size` due entries in a single atomic statement.

@@ -11,9 +11,16 @@ use uuid::Uuid;
 use validator::Validate;
 
 use crate::{
-    AppState, api::{
-        auth::{ACCESS_TOKEN_HEADER, AuthUser, AuthenticatedUser, Claims, is_user_authenticated}, common::AddressDTO, team::get::TeamStatusDTO, validated_json::ValidatedJson,
-    }, application::team, domain::team::{Team, TeamStatus}, error::AppError,
+    AppState,
+    api::{
+        auth::{ACCESS_TOKEN_HEADER, AuthUser, AuthenticatedUser, Claims, is_user_authenticated},
+        common::AddressDTO,
+        team::get::TeamStatusDTO,
+        validated_json::ValidatedJson,
+    },
+    application::team,
+    domain::team::{Team, TeamStatus},
+    error::AppError,
 };
 
 use super::get_user_id;
@@ -31,10 +38,13 @@ pub struct TeamCreateDTO {
     pub mail: Option<String>,
     #[validate(length(max = 50, message = "must be at most 50 characters"))]
     pub phone: Option<String>,
-    #[validate(range(min = 1, max = 10_000, message = "must be between 1 and 10,000"))]
+    #[validate(range(min = 1, max = 255, message = "must be between 1 and 255"))]
     pub members: Option<u32>,
     #[validate(length(max = 500, message = "must be at most 500 characters"))]
     pub diets: Option<String>,
+    /// Honeypot: a field that is invisible on the registration page. Only bots fill it.
+    #[serde(default)]
+    pub website: Option<String>,
 }
 
 impl TeamCreateDTO {
@@ -96,11 +106,14 @@ pub struct TeamUpdateDTO {
     pub mail: Option<String>,
     #[validate(length(max = 50, message = "must be at most 50 characters"))]
     pub phone: Option<String>,
-    #[validate(range(min = 1, max = 10_000, message = "must be between 1 and 10,000"))]
+    #[validate(range(min = 1, max = 255, message = "must be between 1 and 255"))]
     pub members: Option<u32>,
     #[validate(length(max = 500, message = "must be at most 500 characters"))]
     pub diets: Option<String>,
-    pub status: TeamStatusDTO,
+    /// Set by the organiser only. A guest does not send it, and if it does it is ignored: a
+    /// guest can never choose the status of a team.
+    #[serde(default)]
+    pub status: Option<TeamStatusDTO>,
 }
 
 impl TeamUpdateDTO {
@@ -124,7 +137,11 @@ impl TeamUpdateDTO {
             phone: self.phone.clone(),
             members: self.members,
             diets: self.diets.clone(),
-            status: self.status.to_domain(),
+            status: self
+                .status
+                .as_ref()
+                .map(TeamStatusDTO::to_domain)
+                .unwrap_or(TeamStatus::Active),
             canceled_at: None,
             cancel_reason: None,
             access_token: String::new(),
@@ -138,15 +155,28 @@ impl TeamUpdateDTO {
 /// Create a team. Authentication is optional — public registrations via
 /// share links are allowed. Returns the deeplink only if no email was
 /// provided (see TeamCreateResponse).
-#[tracing::instrument(skip(auth, state))]
+#[tracing::instrument(skip(auth, state, payload))]
 pub(super) async fn create_team(
     State(mut state): State<AppState>,
     Path((project_id, team_id)): Path<(Uuid, Uuid)>,
     auth: Option<TypedHeader<Authorization<Bearer>>>,
     ValidatedJson(payload): ValidatedJson<TeamCreateDTO>,
 ) -> Result<(), AppError> {
-    let user_id = get_user_id(&auth, &state.auth)?;
+    let user_id = get_user_id(&auth, &state.auth).await?;
     is_user_authenticated(&payload, user_id.as_deref())?;
+    // The token is chosen by the client. It is the only secret of a team, so
+    // it must at least be a random (version 4) UUID: the nil UUID or a
+    // time-based one would be guessable.
+    if payload.access_token.get_version_num() != 4 {
+        return Err(AppError::bad_request(
+            "accessToken must be a random (version 4) UUID",
+        ));
+    }
+    // A bot that filled the honeypot gets the answer of a success, but nothing is created.
+    if user_id.is_none() && payload.website.as_deref().is_some_and(|v| !v.trim().is_empty()) {
+        tracing::warn!(project.id = %project_id, "registration rejected: honeypot filled");
+        return Ok(());
+    }
     let time = chrono::Utc::now();
     team::create(
         &mut state.db,
@@ -154,6 +184,17 @@ pub(super) async fn create_team(
         &payload.to(&project_id, &team_id, &time),
     )
     .await?;
+    crate::telemetry::metrics::metrics().teams_created.add(
+        1,
+        &[opentelemetry::KeyValue::new(
+            "actor",
+            if user_id.is_some() {
+                "admin"
+            } else {
+                "participant"
+            },
+        )],
+    );
     Ok(())
 }
 
@@ -161,7 +202,7 @@ pub(super) async fn create_team(
 /// - Admin: `Authorization: Bearer <JWT>`
 /// - Participant: `X-Access-Token: <token>`, must match project_id/
 ///   team_id in the path. Canceled team -> 409 (AppError::TeamCanceled).
-#[tracing::instrument(skip(auth, state, headers))]
+#[tracing::instrument(skip(auth, state, headers, payload))]
 pub(super) async fn update_team(
     State(mut state): State<AppState>,
     Path((project_id, team_id)): Path<(Uuid, Uuid)>,
@@ -170,7 +211,13 @@ pub(super) async fn update_team(
     ValidatedJson(payload): ValidatedJson<TeamUpdateDTO>,
 ) -> Result<(), AppError> {
     let time = chrono::Utc::now();
-    if let Some(user_id) = get_user_id(&auth, &state.auth)? {
+    if let Some(user_id) = get_user_id(&auth, &state.auth).await? {
+        let mut payload = payload;
+        if payload.status.is_none() {
+            // Documented contract: an omitted status keeps the current one.
+            let current = team::get(&state.db, &project_id, &user_id, &team_id).await?;
+            payload.status = Some(TeamStatusDTO::from_domain(current.status));
+        }
         team::update(
             &mut state.db,
             &user_id,

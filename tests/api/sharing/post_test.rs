@@ -230,6 +230,16 @@ pub fn get_share_create_json(
         "default_needs_check".to_string(),
         json!(default_needs_check),
     );
+    // What a guest may enter: all four details, so the fixtures keep registering teams with
+    // everything. A confirmed mail address needs a mail address, hence the extra requirement.
+    json_map.insert(
+        "allowed_fields".to_string(),
+        json!(["mail", "phone", "members", "diets"]),
+    );
+    let mut required_fields = required_fields.clone();
+    if require_email_verification && !required_fields.iter().any(|f| f == "mail") {
+        required_fields.push("mail".to_string());
+    }
     json_map.insert("required_fields".to_string(), json!(required_fields));
     json_map.insert(
         "review_trigger_fields".to_string(),

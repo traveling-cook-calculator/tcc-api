@@ -3,11 +3,13 @@ use uuid::Uuid;
 use crate::{auth::get_user_1, project::post_test::get_project_create_json};
 
 mod auth;
-mod project;
 mod course;
+mod design;
+mod email;
 mod health;
 mod plan;
-mod plan_config;
+mod project;
+mod security;
 mod sharing;
 mod team;
 

@@ -43,6 +43,7 @@ struct ShareTeamConfigEntity {
     invite_text: String,
     require_email_verification: bool,
     default_needs_check: bool,
+    allowed_fields: Option<Vec<Option<RequiredFieldEntity>>>,
     required_fields: Option<Vec<Option<RequiredFieldEntity>>>,
     max_teams: Option<i32>,
     registration_deadline: Option<chrono::DateTime<chrono::Utc>>,
@@ -53,6 +54,18 @@ struct ShareTeamConfigEntity {
     notify_admin_on_cancel: bool,
 }
 
+fn fields_to_domain(fields: &Option<Vec<Option<RequiredFieldEntity>>>) -> Vec<RequiredField> {
+    fields
+        .as_ref()
+        .map(|fields| {
+            fields
+                .iter()
+                .filter_map(|field| field.as_ref().map(|field| field.to_domain()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 impl ShareTeamConfigEntity {
     fn from_domain(share: &ShareTeamConfig) -> Self {
         ShareTeamConfigEntity {
@@ -60,6 +73,13 @@ impl ShareTeamConfigEntity {
             invite_text: share.invite_text.clone(),
             require_email_verification: share.require_email_verification,
             default_needs_check: share.default_needs_check,
+            allowed_fields: Some(
+                share
+                    .allowed_fields
+                    .iter()
+                    .map(|field| Some(RequiredFieldEntity::from_domain(field)))
+                    .collect(),
+            ),
             required_fields: Some(
                 share
                     .required_fields
@@ -89,37 +109,16 @@ impl ShareTeamConfigEntity {
             invite_text: self.invite_text.clone(),
             require_email_verification: self.require_email_verification,
             default_needs_check: self.default_needs_check,
-            required_fields: self
-                .required_fields
-                .as_ref()
-                .map(|fields| {
-                    fields
-                        .iter()
-                        .filter_map(|field| {
-                            field
-                                .as_ref()
-                                .map(|field| RequiredFieldEntity::to_domain(*field))
-                        })
-                        .collect()
-                })
-                .unwrap_or_default(),
+            // Rows from before `allowed_fields` existed: what was required was what was shown.
+            allowed_fields: match &self.allowed_fields {
+                Some(_) => fields_to_domain(&self.allowed_fields),
+                None => fields_to_domain(&self.required_fields),
+            },
+            required_fields: fields_to_domain(&self.required_fields),
             max_teams: self.max_teams.map(|max_teams| max_teams as u8),
             registration_deadline: self.registration_deadline,
             edit_deadline: self.edit_deadline,
-            review_trigger_fields: self
-                .review_trigger_fields
-                .as_ref()
-                .map(|fields| {
-                    fields
-                        .iter()
-                        .filter_map(|field| {
-                            field
-                                .as_ref()
-                                .map(|field| RequiredFieldEntity::to_domain(*field))
-                        })
-                        .collect()
-                })
-                .unwrap_or_default(),
+            review_trigger_fields: fields_to_domain(&self.review_trigger_fields),
             notify_admin_on_review: self.notify_admin_on_review,
             notify_admin_on_create: self.notify_admin_on_create,
             notify_admin_on_cancel: self.notify_admin_on_cancel,
@@ -141,12 +140,13 @@ impl ShareRepository {
     {
         let share = ShareTeamConfigEntity::from_domain(data);
 
-        sqlx::query( 
+        sqlx::query(
             "INSERT INTO share
                 (id, created, invite_text, require_email_verification, default_needs_check,
                  required_fields, max_teams, registration_deadline, edit_deadline,
-                 review_trigger_fields, notify_admin_on_review, notify_admin_on_create, notify_admin_on_cancel)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+                 review_trigger_fields, notify_admin_on_review, notify_admin_on_create, notify_admin_on_cancel,
+                 allowed_fields)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
              ON CONFLICT (id) DO UPDATE SET
                 created = EXCLUDED.created,
                 invite_text = EXCLUDED.invite_text,
@@ -159,7 +159,8 @@ impl ShareRepository {
                 review_trigger_fields = EXCLUDED.review_trigger_fields,
                 notify_admin_on_review = EXCLUDED.notify_admin_on_review,
                 notify_admin_on_create = EXCLUDED.notify_admin_on_create,
-                notify_admin_on_cancel = EXCLUDED.notify_admin_on_cancel",
+                notify_admin_on_cancel = EXCLUDED.notify_admin_on_cancel,
+                allowed_fields = EXCLUDED.allowed_fields",
         )
         .bind(project_id)
         .bind(share.created)
@@ -174,6 +175,7 @@ impl ShareRepository {
         .bind(share.notify_admin_on_review)
         .bind(share.notify_admin_on_create)
         .bind(share.notify_admin_on_cancel)
+        .bind(&share.allowed_fields)
         .execute(executor)
         .await
         .map_err(AppError::from)?;
@@ -193,7 +195,8 @@ impl ShareRepository {
         sqlx::query_as::<_, ShareTeamConfigEntity>(
             "SELECT id, created, invite_text, require_email_verification, default_needs_check,
             required_fields, max_teams, registration_deadline, edit_deadline,
-            review_trigger_fields, notify_admin_on_review, notify_admin_on_create, notify_admin_on_cancel 
+            review_trigger_fields, notify_admin_on_review, notify_admin_on_create, notify_admin_on_cancel,
+            allowed_fields
             FROM share WHERE id = $1",
         )
         .bind(id_filter)

@@ -35,7 +35,7 @@ pub(super) async fn resend_verification(
     auth: Option<TypedHeader<Authorization<Bearer>>>,
     headers: HeaderMap,
 ) -> Result<(), AppError> {
-    let user_id_opt = get_user_id(&auth, &state.auth)?;
+    let user_id_opt = get_user_id(&auth, &state.auth).await?;
 
     let access_token_opt = headers
         .get(ACCESS_TOKEN_HEADER)
@@ -51,9 +51,10 @@ pub(super) async fn resend_verification(
     .await
 }
 
-/// Self-service: cancel the team (no delete, only a status change).
-/// Participant-only action, notifies the admin if enabled.
-#[tracing::instrument(skip(state, headers))]
+/// Self-service: cancel the team. Participant-only action, notifies the admin if enabled.
+/// The team is not deleted: it keeps its contact data (name, mail, phone) until the organiser
+/// confirms the cancellation (deleting the team). Diets, members and address are deleted at once.
+#[tracing::instrument(skip(state, headers, payload))]
 pub(super) async fn cancel_team(
     State(mut state): State<AppState>,
     Path((project_id, team_id)): Path<(Uuid, Uuid)>,
@@ -75,18 +76,34 @@ pub(super) async fn cancel_team(
     .await
 }
 
-/// Self-service: explicitly confirm the email address. Deliberately POST
-/// instead of GET (mail-scanner prefetching concern).
-#[tracing::instrument(skip(state, headers))]
+#[derive(Debug, Deserialize, Validate)]
+pub struct VerifyEmailRequest {
+    /// The secret from the link in the invitation mail.
+    #[validate(length(min = 1, max = 100, message = "must be between 1 and 100 characters"))]
+    pub secret: String,
+}
+
+/// Self-service: confirm the email address. Needs the team's access token (header) AND the
+/// secret from the mail link (body): the team link the guest keeps is not enough. Deliberately
+/// POST instead of GET (mail-scanner prefetching concern).
+#[tracing::instrument(skip(state, headers, payload))]
 pub(super) async fn verify_team_email(
     State(mut state): State<AppState>,
     Path((project_id, team_id)): Path<(Uuid, Uuid)>,
     headers: HeaderMap,
+    ValidatedJson(payload): ValidatedJson<VerifyEmailRequest>,
 ) -> Result<(), AppError> {
     let access_token = headers
         .get(ACCESS_TOKEN_HEADER)
         .and_then(|v| v.to_str().ok())
         .ok_or_else(|| AppError::missing_header(ACCESS_TOKEN_HEADER.to_string()))?;
 
-    team::verify_email_by_token(&mut state.db, &project_id, &team_id, access_token).await
+    team::verify_email(
+        &mut state.db,
+        &project_id,
+        &team_id,
+        access_token,
+        &payload.secret,
+    )
+    .await
 }

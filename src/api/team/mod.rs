@@ -5,6 +5,7 @@ use axum::{
 };
 use axum_extra::TypedHeader;
 use headers::{Authorization, authorization::Bearer};
+use tower_governor::GovernorLayer;
 
 use crate::{
     AppState,
@@ -17,6 +18,15 @@ mod get;
 mod self_service;
 mod team;
 
+/// The stricter per-address limit of the routes that create a team, send or confirm a mail.
+/// It comes on top of the general limit. (A macro, because the layer's type is unwieldy.)
+macro_rules! strict {
+    ($state:expr) => {
+        GovernorLayer::new($state.strict_limit.clone())
+            .error_handler(crate::rate_limit_response)
+    };
+}
+
 pub fn routes(app_state: AppState) -> Router<AppState> {
     Router::new()
         .route(
@@ -28,7 +38,7 @@ pub fn routes(app_state: AppState) -> Router<AppState> {
         )
         .route(
             "/project/{project_id}/team/{team_id}",
-            post(team::create_team),
+            post(team::create_team).layer(strict!(app_state)),
         )
         .route("/project/{project_id}/team/{team_id}", get(get::get_team))
         .route(
@@ -51,15 +61,15 @@ pub fn routes(app_state: AppState) -> Router<AppState> {
         )
         .route(
             "/project/{project_id}/team/{team_id}/resend-verification",
-            post(self_service::resend_verification),
+            post(self_service::resend_verification).layer(strict!(app_state)),
         )
         .route(
             "/project/{project_id}/team/{team_id}/cancel",
-            post(self_service::cancel_team),
+            post(self_service::cancel_team).layer(strict!(app_state)),
         )
         .route(
             "/project/{project_id}/team/{team_id}/verify",
-            post(self_service::verify_team_email),
+            post(self_service::verify_team_email).layer(strict!(app_state)),
         )
 }
 
@@ -74,14 +84,26 @@ pub fn routes(app_state: AppState) -> Router<AppState> {
 /// * A valid bearer token without the `user` permission: `Err` with
 ///   `AppError::Forbidden` (HTTP 403). This mirrors `require_permission`, which
 ///   protects the routes that are not dual-auth.
-pub(crate) fn get_user_id(
+pub(crate) async fn get_user_id(
     auth: &Option<TypedHeader<Authorization<Bearer>>>,
     auth_state: &AuthState,
 ) -> Result<Option<String>, AppError> {
     match auth {
         Some(header) => {
-            let claims = auth_state.verify_token(header.token())?;
+            let claims = auth_state
+                .verify_token(header.token())
+                .await
+                .inspect_err(|e| {
+                    crate::api::auth::reject(
+                        crate::api::auth::AuthFailure::InvalidToken,
+                        &format!("Token validation error: {e}"),
+                    );
+                })?;
             if !auth_state.has_permission(&claims, USER_ROLE) {
+                crate::api::auth::reject(
+                    crate::api::auth::AuthFailure::MissingPermission,
+                    "Missing permission 'user'",
+                );
                 return Err(AppError::forbidden(format!(
                     "missing required permission '{USER_ROLE}'"
                 )));

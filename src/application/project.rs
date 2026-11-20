@@ -7,8 +7,9 @@ use crate::{
     infrastructure::{
         Database,
         db::{
-            ProjectRepository, address::AddressRepository, plan::PlanRepository,
-            point::PointRepository,
+            EmailOutboxRepository, ProjectRepository, address::AddressRepository,
+            audit_log::AuditLogRepository, plan::PlanRepository, point::PointRepository,
+            team::TeamRepository,
         },
     },
 };
@@ -88,6 +89,14 @@ pub async fn update_project_meta(
     Ok(())
 }
 
+/// Deletes a project with everything that belongs to it.
+///
+/// The database cascades teams (and their notes), courses, share config, plan,
+/// designs and uploaded images. Not removed by a cascade, and therefore deleted
+/// explicitly in the same transaction: the start/end points and the addresses of
+/// points and teams (the project and the teams reference them, not the other
+/// way round), and the participant data that has no foreign key to the team
+/// (audit entries, queued and sent e-mails).
 pub async fn delete_project(
     db: &mut Database,
     project_id: &Uuid,
@@ -95,9 +104,50 @@ pub async fn delete_project(
 ) -> Result<(), AppError> {
     let mut tx = db.pool.begin().await?;
 
+    // Serializes against concurrent changes and answers "not found" for
+    // projects of other users.
+    ProjectRepository
+        .lock_for_owner(&mut *tx, project_id, user_id)
+        .await?;
+
+    let mut address_ids = TeamRepository
+        .select_address_ids_for_project(&mut *tx, project_id)
+        .await?;
+    let mut point_ids = Vec::new();
+    let start = ProjectRepository
+        .select_start_point_id(&mut *tx, project_id, user_id)
+        .await?;
+    let end = ProjectRepository
+        .select_end_point_id(&mut *tx, project_id, user_id)
+        .await?;
+    for point_id in [start, end].into_iter().flatten() {
+        let point = PointRepository.select(&mut *tx, &point_id).await?;
+        address_ids.push(point.address.id);
+        point_ids.push(point_id);
+    }
+    address_ids.sort();
+    address_ids.dedup();
+    point_ids.sort();
+    point_ids.dedup();
+
+    AuditLogRepository
+        .delete_for_project(&mut *tx, project_id)
+        .await?;
+    EmailOutboxRepository
+        .delete_for_project(&mut *tx, project_id)
+        .await?;
+
     ProjectRepository
         .delete(&mut *tx, project_id, user_id)
         .await?;
+
+    for point_id in &point_ids {
+        PointRepository.delete(&mut *tx, point_id).await?;
+    }
+    for address_id in &address_ids {
+        AddressRepository.delete(&mut *tx, address_id).await?;
+    }
+
     tx.commit().await?;
     Ok(())
 }

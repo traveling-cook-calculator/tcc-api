@@ -1,7 +1,15 @@
-{{heading_prefix}} {{project_name}}!
+{{heading_prefix}} {{project_name}}
 
-{{greeting_prefix}} {{team_name}},
+{{greeting_prefix}} {{team_name}}, {{intro}}
+{{#if verify_url}}
+{{pending_title}}
+{{pending_text}}{{#if requires_verification}} {{pending_required}}{{/if}}
+{{verify_button}}: {{verify_url}}
+{{/if}}
+{{manage_text}}
+{{manage_button}}: {{deeplink_url}}
 
-{{intro}}{{#if requires_verification}} {{verify_note}}{{/if}}
-
-{{button_label}}: {{deeplink_url}}
+{{keep_note}}
+{{#if verify_url}}
+{{ignore_note}}
+{{/if}}

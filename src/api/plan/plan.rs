@@ -14,8 +14,6 @@ use crate::{
     error::AppError,
 };
 
-use super::get::PlanConfigDTO;
-
 #[derive(Debug, Clone, Deserialize, Validate)]
 pub struct UpdatePlanRequestDTO {
     pub hosting_list: Vec<HostingDTO>,
@@ -36,7 +34,7 @@ impl UpdatePlanRequestDTO {
 }
 
 /// Update plan for Project project
-#[tracing::instrument(skip(claims, state))]
+#[tracing::instrument(skip(claims, state, payload))]
 pub(super) async fn update_plan(
     Extension(claims): Extension<Claims>,
     State(mut state): State<AppState>,
@@ -65,25 +63,4 @@ pub(super) async fn confirm_plan(
     Path(project_id): Path<Uuid>,
 ) -> Result<(), AppError> {
     plan::confirm_plan(&mut state.db, &project_id, &claims.sub).await
-}
-
-/// Update plan config for Project project
-#[tracing::instrument(skip(claims, state))]
-pub(super) async fn update_plan_config(
-    Extension(claims): Extension<Claims>,
-    State(mut state): State<AppState>,
-    Path(project_id): Path<Uuid>,
-    ValidatedJson(payload): ValidatedJson<PlanConfigDTO>,
-) -> Result<(), AppError> {
-    plan::create_or_update_config(&mut state.db, payload.to_domain(project_id), &claims.sub).await
-}
-
-/// Delete plan config for Project project
-#[tracing::instrument(skip(claims, state))]
-pub(super) async fn delete_plan_config(
-    Extension(claims): Extension<Claims>,
-    State(mut state): State<AppState>,
-    Path(project_id): Path<Uuid>,
-) -> Result<(), AppError> {
-    plan::delete_config(&mut state.db, &project_id, &claims.sub).await
 }

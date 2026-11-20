@@ -1,0 +1,13 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+rule_files:
+  - /etc/prometheus/alerts.yml
+
+scrape_configs:
+  # The application pushes OTLP to the collector, the collector exposes the
+  # metrics here. Nothing is scraped from the (internet facing) API itself.
+  - job_name: tcc-api
+    static_configs:
+      - targets: ["collector:8889"]

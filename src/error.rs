@@ -1,6 +1,7 @@
 use axum::{
     Json,
     extract::rejection::JsonRejection,
+    http::{HeaderValue, header::RETRY_AFTER},
     response::{IntoResponse, Response},
 };
 use chrono::{DateTime, Utc};
@@ -70,9 +71,6 @@ pub enum AppError {
     #[error("Plan in project {1} with user id {0} not found")]
     PlanNotFound(String, Uuid),
 
-    #[error("Plan configuration in project {1} with user id {0} not found")]
-    PlanConfigNotFound(String, Uuid),
-
     #[error("Point with id {0} not found")]
     PointNotFound(Uuid),
 
@@ -129,6 +127,62 @@ pub enum AppError {
     #[error("One or more team ids in the provided list are invalid for this project")]
     InvalidTeamIdList(InvalidTeamIdReason),
 
+    #[error("Design with id {0} not found")]
+    DesignNotFound(Uuid),
+
+    #[error("Design image with id {0} not found")]
+    DesignImageNotFound(Uuid),
+
+    #[error("No active design is set for this project")]
+    NoActiveDesign,
+
+    #[error("Design with id {0} already exists")]
+    DesignAlreadyExists(Uuid),
+
+    #[error("Design limit reached for project {0}")]
+    DesignLimitReached(Uuid),
+
+    /// The image id is already used for an image with different content.
+    #[error("Design image with id {0} already exists with different content")]
+    DesignImageAlreadyExists(Uuid),
+
+    #[error("Design image limit reached for project {0}")]
+    DesignImageLimitReached(Uuid),
+
+    #[error("Design image storage limit reached for project {0}")]
+    DesignImageStorageLimitReached(Uuid),
+
+    #[error("Design image with id {0} is still used by a design")]
+    DesignImageInUse(Uuid),
+
+    /// The request is syntactically broken (400), as opposed to
+    /// `UnprocessableEntity` (well-formed but violates the rules, 422).
+    #[error("{0}")]
+    BadRequest(String),
+
+    #[error("{0}")]
+    UnprocessableEntity(String),
+
+    #[error("The request body is too large")]
+    PayloadTooLarge(usize),
+
+    #[error("{0}")]
+    UnsupportedMediaType(String),
+
+    #[error("The If-Match header is required; the current ETag is returned by GET")]
+    PreconditionRequired,
+
+    #[error("The resource was modified in the meantime (If-Match does not match)")]
+    PreconditionFailed,
+
+    /// Seconds until the client may retry (`Retry-After`).
+    #[error("Too many requests; retry after {0} seconds")]
+    TooManyRequests(u64),
+
+    /// A canceled team no longer gets any data, only this information.
+    #[error("Team has canceled its participation; no data is available")]
+    TeamCanceledNoData,
+
     #[error(transparent)]
     JsonRejection(JsonRejection),
 
@@ -147,8 +201,6 @@ pub enum AppError {
     #[error("Missing required field: {0} for creating or updating team in project {1}")]
     MissingRequiredField(RequiredField, Uuid),
 
-    #[error("Team is not verified")]
-    TeamIsNotVerified,
 
     #[error("Verification resend limit reached for team {0}")]
     VerificationResendLimitReached(Uuid),
@@ -248,16 +300,6 @@ impl AppError {
         let user_id = user_id.into();
         tracing::warn!(user.id = %user_id, project.id = %project_id, "Plan not found");
         Self::PlanNotFound(user_id, project_id)
-    }
-
-    pub fn plan_config_not_found(user_id: impl Into<String>, project_id: Uuid) -> Self {
-        let user_id = user_id.into();
-        tracing::warn!(
-            user.id = %user_id,
-            project.id = %project_id,
-            "Plan configuration not found"
-        );
-        Self::PlanConfigNotFound(user_id, project_id)
     }
 
     pub fn point_not_found(point_id: Uuid) -> Self {
@@ -397,17 +439,103 @@ impl AppError {
         Self::MissingRequiredField(required_field, project_id)
     }
 
-    pub fn team_is_not_verified() -> Self {
-        tracing::warn!("Team is not verified");
-        Self::TeamIsNotVerified
-    }
-
     pub fn verification_resend_limit_reached(team_id: Uuid) -> Self {
         tracing::warn!(
             team.id = %team_id,
             "Verification resend limit reached for team"
         );
         Self::VerificationResendLimitReached(team_id)
+    }
+
+    pub fn design_not_found(design_id: Uuid) -> Self {
+        tracing::warn!(design.id = %design_id, "Design not found");
+        Self::DesignNotFound(design_id)
+    }
+
+    pub fn design_image_not_found(image_id: Uuid) -> Self {
+        tracing::warn!(design_image.id = %image_id, "Design image not found");
+        Self::DesignImageNotFound(image_id)
+    }
+
+    pub fn no_active_design() -> Self {
+        tracing::warn!("No active design for project");
+        Self::NoActiveDesign
+    }
+
+    pub fn design_already_exists(design_id: Uuid) -> Self {
+        tracing::warn!(design.id = %design_id, "Design already exists");
+        Self::DesignAlreadyExists(design_id)
+    }
+
+    pub fn design_limit_reached(project_id: Uuid) -> Self {
+        tracing::warn!(project.id = %project_id, "Design limit reached");
+        Self::DesignLimitReached(project_id)
+    }
+
+    pub fn design_image_already_exists(image_id: Uuid) -> Self {
+        tracing::warn!(design_image.id = %image_id, "Design image already exists with different content");
+        Self::DesignImageAlreadyExists(image_id)
+    }
+
+    pub fn design_image_limit_reached(project_id: Uuid) -> Self {
+        tracing::warn!(project.id = %project_id, "Design image limit reached");
+        Self::DesignImageLimitReached(project_id)
+    }
+
+    pub fn design_image_storage_limit_reached(project_id: Uuid) -> Self {
+        tracing::warn!(project.id = %project_id, "Design image storage limit reached");
+        Self::DesignImageStorageLimitReached(project_id)
+    }
+
+    pub fn design_image_in_use(image_id: Uuid) -> Self {
+        tracing::warn!(design_image.id = %image_id, "Design image is still in use");
+        Self::DesignImageInUse(image_id)
+    }
+
+    pub fn bad_request(message: impl Into<String>) -> Self {
+        let message = message.into();
+        tracing::warn!(error = %message, "Bad request");
+        Self::BadRequest(message)
+    }
+
+    pub fn unprocessable(message: impl Into<String>) -> Self {
+        let message = message.into();
+        tracing::warn!(error = %message, "Unprocessable entity");
+        Self::UnprocessableEntity(message)
+    }
+
+    pub fn payload_too_large(limit: usize) -> Self {
+        tracing::warn!(limit = limit, "Payload too large");
+        Self::PayloadTooLarge(limit)
+    }
+
+    pub fn unsupported_media_type(message: impl Into<String>) -> Self {
+        let message = message.into();
+        tracing::warn!(error = %message, "Unsupported media type");
+        Self::UnsupportedMediaType(message)
+    }
+
+    pub fn precondition_required() -> Self {
+        tracing::warn!("If-Match header missing");
+        Self::PreconditionRequired
+    }
+
+    pub fn precondition_failed() -> Self {
+        tracing::warn!("If-Match does not match the current revision");
+        Self::PreconditionFailed
+    }
+
+    pub fn too_many_requests(retry_after_secs: u64) -> Self {
+        tracing::warn!(retry_after_secs = retry_after_secs, "Rate limit exceeded");
+        crate::telemetry::metrics::metrics()
+            .rate_limited
+            .add(1, &[opentelemetry::KeyValue::new("scope", "application")]);
+        Self::TooManyRequests(retry_after_secs)
+    }
+
+    pub fn team_canceled_no_data() -> Self {
+        tracing::warn!("Canceled team requested data");
+        Self::TeamCanceledNoData
     }
 
     pub fn internal_error(error: anyhow::Error) -> Self {
@@ -421,21 +549,26 @@ impl AppError {
             | Self::TeamLimitReached(..)
             | Self::MissingField(..)
             | Self::CourseLimitReached(_)
+            | Self::DesignLimitReached(_)
+            | Self::DesignImageLimitReached(_)
+            | Self::DesignImageStorageLimitReached(_)
             | Self::ProjectLimitReached(_)
             | Self::ValidationError(_)
             | Self::JsonRejection(_)
             | Self::VerificationResendLimitExceeded(_)
             | Self::EditDeadlineExceeded(_)
             | Self::MissingHeader(_)
+            | Self::BadRequest(_)
             | Self::InvalidTeamIdList(_)
-            | Self::MissingRequiredField(..)
-            | Self::TeamIsNotVerified => StatusCode::BAD_REQUEST,
+            | Self::MissingRequiredField(..) => StatusCode::BAD_REQUEST,
 
             Self::AddressNotFound(_)
             | Self::ProjectNotFound(_)
             | Self::CourseNotFound(..)
             | Self::PlanNotFound(..)
-            | Self::PlanConfigNotFound(..)
+            | Self::DesignNotFound(_)
+            | Self::DesignImageNotFound(_)
+            | Self::NoActiveDesign
             | Self::PointNotFound(_)
             | Self::StartPointNotFound(_)
             | Self::EndPointNotFound(_)
@@ -445,6 +578,12 @@ impl AppError {
             | Self::ShareNotFound(_)
             | Self::TeamNotFoundByToken => StatusCode::NOT_FOUND,
 
+            // No free connection in time / database gone: the caller should
+            // try again later. That is not an internal bug (500) but overload.
+            Self::DatabaseError(sqlx::Error::PoolTimedOut | sqlx::Error::PoolClosed) => {
+                StatusCode::SERVICE_UNAVAILABLE
+            }
+
             Self::DatabaseError(_) | Self::InternalError(_) | Self::SerializationError(_) => {
                 StatusCode::INTERNAL_SERVER_ERROR
             }
@@ -453,11 +592,22 @@ impl AppError {
 
             Self::Forbidden(_) => StatusCode::FORBIDDEN,
 
+            Self::UnprocessableEntity(_) => StatusCode::UNPROCESSABLE_ENTITY,
+            Self::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::UnsupportedMediaType(_) => StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            Self::PreconditionRequired => StatusCode::PRECONDITION_REQUIRED,
+            Self::PreconditionFailed => StatusCode::PRECONDITION_FAILED,
+            Self::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,
+
             Self::TeamCanceled
+            | Self::TeamCanceledNoData
             | Self::PlanIsStale(_)
             | Self::AuditLogLimitReached(..)
             | Self::ProjectAlreadyExists(_)
             | Self::CourseAlreadyExists(_)
+            | Self::DesignAlreadyExists(_)
+            | Self::DesignImageAlreadyExists(_)
+            | Self::DesignImageInUse(_)
             | Self::NoteAlreadyExists(_)
             | Self::TeamAlreadyExists(_)
             | Self::VerificationResendLimitReached(_) => StatusCode::CONFLICT,
@@ -504,6 +654,18 @@ impl IntoResponse for AppError {
             self.to_string()
         };
 
-        (status, Json(json!({ "error": error_message }))).into_response()
+        let retry_after = match &self {
+            Self::TooManyRequests(secs) => Some(*secs),
+            Self::DatabaseError(sqlx::Error::PoolTimedOut) => Some(2),
+            _ => None,
+        };
+
+        let mut response = (status, Json(json!({ "error": error_message }))).into_response();
+        if let Some(secs) = retry_after {
+            response
+                .headers_mut()
+                .insert(RETRY_AFTER, HeaderValue::from(secs.max(1)));
+        }
+        response
     }
 }

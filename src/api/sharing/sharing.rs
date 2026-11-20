@@ -27,6 +27,10 @@ pub struct CreateShareConfigRequest {
     pub invite_text: String,
     pub require_email_verification: bool,
     pub default_needs_check: bool,
+    /// Optional for older clients: missing means "what is required" (the former behaviour).
+    #[validate(length(max = 4, message = "may be empty or contain at most 4 allowed fields"))]
+    #[serde(default)]
+    pub allowed_fields: Option<Vec<RequiredFieldDTO>>,
     #[validate(length(max = 4, message = "may be empty or contain at most 4 required fields"))]
     pub required_fields: Vec<RequiredFieldDTO>,
     #[validate(range(min = 1, max = 128, message = "must be between 1 and 128"))]
@@ -49,6 +53,13 @@ impl CreateShareConfigRequest {
             invite_text: self.invite_text.clone(),
             require_email_verification: self.require_email_verification,
             default_needs_check: self.default_needs_check,
+            allowed_fields: self
+                .allowed_fields
+                .as_ref()
+                .unwrap_or(&self.required_fields)
+                .iter()
+                .map(RequiredFieldDTO::to_domain)
+                .collect(),
             required_fields: self
                 .required_fields
                 .iter()
@@ -71,7 +82,7 @@ impl CreateShareConfigRequest {
 }
 
 /// Create a new team sharing configuration.
-#[tracing::instrument(skip(claims, state))]
+#[tracing::instrument(skip(claims, state, payload))]
 pub(super) async fn create_share_config(
     Extension(claims): Extension<Claims>,
     State(mut state): State<AppState>,
@@ -92,7 +103,7 @@ pub(super) async fn create_share_config(
 /// Update an existing team sharing configuration.
 ///
 /// The existing config is fetched first so its stable ID is preserved.
-#[tracing::instrument(skip(claims, state))]
+#[tracing::instrument(skip(claims, state, payload))]
 pub(super) async fn update_share_config(
     Extension(claims): Extension<Claims>,
     State(mut state): State<AppState>,

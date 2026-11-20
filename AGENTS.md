@@ -16,8 +16,20 @@ DeepSeek in this repository.
    Do not introduce reverse dependencies.
 4. Prefer existing patterns and helper functions over inventing new ones.
 5. Run `cargo fmt --all` after every Rust edit before finishing a task.
-6. The README still mentions Diesel and a `src/db`/`src/rest` layout. That is
-   outdated. The real code uses `sqlx` and the layout below.
+6. The code uses `sqlx` (not Diesel) and the layout below.
+7. **Personal data never goes into logs, spans or metrics.** Every
+   `#[tracing::instrument]` must skip request bodies, claims, tokens, mail
+   addresses, phones, addresses (`skip(payload, ...)`); `src/log_safety_tests.rs`
+   fails the build otherwise. Metric attributes have a small fixed set of values
+   (never ids or names).
+8. **Every new table or column with personal data needs a retention rule**
+   (`src/application/retention.rs`, `docs/DATENSCHUTZ.md`) and must be part of
+   `GET /me/export` and the erase paths. Add a DB test for it.
+9. **Every new route must be documented in `openapi/swagger.yml`** with its
+   `security`; `tests/api/security` checks that bearer-only routes refuse
+   requests without a token.
+10. Read configuration only in `src/config.rs` (strict in production), not with
+    `std::env::var` in handlers.
 
 ## How to use the VS Code tools
 
@@ -63,13 +75,19 @@ use the exact equivalent command from the table.
 
 ```
 src/
-  main.rs                   # Server setup and middleware configuration
+  main.rs                   # Wiring: config, telemetry, middleware stack, shutdown
+  config.rs                 # Environment configuration (strict in production)
+  telemetry/                # Logs/traces/metrics (OTLP), HTTP middleware, metrics
+  jobs.rs                   # Background jobs (retention, image GC) with locking + metrics
+  rate_limit.rs             # Client IP behind proxies
   error.rs                  # AppError + error mapping
   api/                      # HTTP layer: handlers, DTOs, auth, routes
   application/              # Business logic / orchestration
+    mail/                   # Mail worker, template engine, context building
+    retention.rs, account.rs # Data deletion, export/erasure of the account
   domain/                   # Domain types
-  infrastructure/           # DB (sqlx), mail, external integrations
-  mail/                     # Email templates + SMTP worker
+  infrastructure/           # DB (sqlx), external integrations
+docs/                       # DATENSCHUTZ, OBSERVABILITY, PRODUCTION_READINESS
 migrations/                 # sqlx SQL migrations (*.up.sql / *.down.sql)
 tests/api/                  # Integration tests, entry point: tests/api/mod.rs
 email_templates/            # Email body/subject templates
@@ -81,6 +99,8 @@ openapi/swagger.yml         # OpenAPI 3.0 specification
 - Test infrastructure is started with the `docker compose` command above.
 - The test binary is defined in `Cargo.toml` as `name = "api"` with path
   `tests/api/mod.rs`.
+- Unit and DB tests: `DATABASE_URL=postgresql://postgres:password123@localhost:5432/tcc_db cargo test --bin tcc_api -- --include-ignored`
+  (DB tests are `#[ignore]`d without a database).
 - Tests require a running API instance and PostgreSQL. In CI, environment
   variables such as `DATABASE_URL`, `SMTP_HOST`, `EMAIL_TEMPLATES_DIR`,
   `TEAM_DEEPLINK_BASE_URL`, and `ADMIN_TEAM_LINK_BASE_URL` are set explicitly;
@@ -90,10 +110,11 @@ openapi/swagger.yml         # OpenAPI 3.0 specification
 
 ## Style and conventions
 
-- Rust edition 2021.
+- Rust edition 2024 (see `Cargo.toml`).
 - Errors are centralized via `src/error.rs` (`thiserror` + `anyhow`).
 - Request/response DTOs live in `src/api/models.rs` and are validated with the
   `validator` crate.
-- Authentication uses JWT (`jsonwebtoken`) with Auth0 JWKS caching.
+- Authentication uses JWT (`jsonwebtoken`) against Keycloak; the signing keys
+  are refreshed in the background and on an unknown key id.
 - Format with `cargo fmt`, lint with `cargo clippy`. Match surrounding code
   conventions instead of introducing different formatting or error handling.

@@ -76,7 +76,7 @@ impl AuthenticatedUser for ProjectCreateDTO {
     }
 }
 
-#[tracing::instrument(skip(claims, state))]
+#[tracing::instrument(skip(claims, state, payload))]
 pub(super) async fn create_project_project(
     Extension(claims): Extension<Claims>,
     State(mut state): State<AppState>,
@@ -96,7 +96,7 @@ pub(super) async fn delete_project_project(
     project::delete_project(&mut state.db, &project_id, &claims.sub).await
 }
 
-#[tracing::instrument(skip(claims, state))]
+#[tracing::instrument(skip(claims, state, payload))]
 pub(super) async fn patch_project_meta(
     Extension(claims): Extension<Claims>,
     State(mut state): State<AppState>,
@@ -106,7 +106,7 @@ pub(super) async fn patch_project_meta(
     project::update_project_meta(&mut state.db, &claims.sub, &payload.to_domain(&project_id)).await
 }
 
-#[tracing::instrument(skip(claims, state))]
+#[tracing::instrument(skip(claims, state, payload))]
 pub(super) async fn patch_start_point(
     Extension(claims): Extension<Claims>,
     State(mut state): State<AppState>,
@@ -122,7 +122,7 @@ pub(super) async fn patch_start_point(
     .await
 }
 
-#[tracing::instrument(skip(claims, state))]
+#[tracing::instrument(skip(claims, state, payload))]
 pub(super) async fn patch_end_point(
     Extension(claims): Extension<Claims>,
     State(mut state): State<AppState>,

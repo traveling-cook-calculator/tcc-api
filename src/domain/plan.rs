@@ -1,27 +1,5 @@
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, Utc};
 use uuid::Uuid;
-
-#[derive(Debug, Clone)]
-pub enum Access {
-    Link,
-    Account,
-}
-
-#[derive(Debug, Clone)]
-pub enum Language {
-    Deutsch,
-    English,
-}
-
-#[derive(Debug, Clone)]
-pub struct PlanConfig {
-    pub id: Uuid,
-    pub access: Vec<Access>,
-    pub title: String,
-    pub description: String,
-    pub date: NaiveDate,
-    pub language: Language,
-}
 
 #[derive(Debug, Clone)]
 pub struct Hosting {

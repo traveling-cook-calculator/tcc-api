@@ -1,6 +1,6 @@
 use axum::{
-    extract::{Path, State},
     Extension,
+    extract::{Path, State},
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -8,11 +8,11 @@ use uuid::Uuid;
 use validator::Validate;
 
 use crate::{
+    AppState,
     api::{auth::Claims, validated_json::ValidatedJson},
     application::note,
     domain::Note,
     error::AppError,
-    AppState,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize, Validate)]
@@ -39,7 +39,7 @@ impl NoteCreateDTO {
 }
 
 /// Create note for team
-#[tracing::instrument(skip(claims, state))]
+#[tracing::instrument(skip(claims, state, payload))]
 pub(super) async fn create_team_note(
     Extension(claims): Extension<Claims>,
     State(mut state): State<AppState>,

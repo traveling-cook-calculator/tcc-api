@@ -7,6 +7,12 @@ use crate::domain::team::{Team, TeamSortOption, TeamStatus};
 use crate::error::AppError;
 use crate::infrastructure::db::address::AddressEntity;
 
+/// Compares two tokens without leaking where they differ.
+fn token_matches(stored: &str, provided: &str) -> bool {
+    use subtle::ConstantTimeEq;
+    stored.as_bytes().ct_eq(provided.as_bytes()).into()
+}
+
 pub struct TeamRepository;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
@@ -250,7 +256,30 @@ impl TeamRepository {
         .fetch_one(executor)
         .await
         .map_err(AppError::from)
-        .and_then(|count| Ok(count as u8))
+        // Saturates (the table could hold more rows than the limit allows).
+        .map(|count| count.clamp(0, i64::from(u8::MAX)) as u8)
+    }
+
+    /// Teams that still take part, i.e. everything but the canceled ones. This is the number
+    /// the share configuration's `max_teams` is compared with: a team that canceled frees its
+    /// place.
+    #[tracing::instrument(skip(self, executor))]
+    pub async fn count_not_canceled_for_project<'e, E>(
+        &self,
+        executor: E,
+        project_id_filter: &Uuid,
+    ) -> Result<u8, AppError>
+    where
+        E: sqlx::PgExecutor<'e>,
+    {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM team WHERE project_id = $1 AND status <> 'canceled'",
+        )
+        .bind(project_id_filter)
+        .fetch_one(executor)
+        .await
+        .map_err(AppError::from)
+        .map(|count| count.clamp(0, i64::from(u8::MAX)) as u8)
     }
 
     /// Backs `team::get_list` (admin team list in `get.rs`).
@@ -398,7 +427,7 @@ impl TeamRepository {
     /// deeplink token, without knowing project_id/user_id. Backs
     /// `team::get_by_token_with_deadline` in `get.rs`, alongside
     /// `select_edit_deadline_by_token` below.
-    #[tracing::instrument(skip(self, executor))]
+    #[tracing::instrument(skip(self, executor, access_token))]
     pub async fn select_by_token<'e, E>(
         &self,
         executor: E,
@@ -409,26 +438,67 @@ impl TeamRepository {
     where
         E: sqlx::PgExecutor<'e>,
     {
+        // The token is compared in Rust in constant time, not by the database
+        // (`=` on text is not constant time). A wrong token and a missing team
+        // produce the same error and do comparable work.
         let query = format!(
             "SELECT {}
              FROM team t
              INNER JOIN address a ON a.id = t.address
-             WHERE t.id = $1 AND t.project_id = $2 AND t.access_token = $3",
+             WHERE t.id = $1 AND t.project_id = $2",
             TEAM_ADDRESS_COLUMNS
         );
 
-        let row: TeamWithAddressRow = sqlx::query_as(&query)
+        let row: Option<TeamWithAddressRow> = sqlx::query_as(&query)
             .bind(team_id)
             .bind(project_id)
-            .bind(access_token)
-            .fetch_one(executor)
+            .fetch_optional(executor)
             .await
-            .map_err(|e| match e {
-                sqlx::Error::RowNotFound => AppError::team_not_found_by_token(),
-                other => AppError::from(other),
-            })?;
+            .map_err(AppError::from)?;
 
-        Ok(row.to_domain())
+        match row {
+            Some(row) => {
+                let team = row.to_domain();
+                if token_matches(&team.access_token, access_token) {
+                    Ok(team)
+                } else {
+                    Err(AppError::team_not_found_by_token())
+                }
+            }
+            None => {
+                let _ = token_matches(&"0".repeat(access_token.len().min(256)), access_token);
+                Err(AppError::team_not_found_by_token())
+            }
+        }
+    }
+
+    /// Teams of one project by id, WITH their address text (in contrast to
+    /// `select_by_ids_for_project`, whose result carries an empty address).
+    /// Not scoped by owner: for the mail worker, which works on queued rows.
+    #[tracing::instrument(skip(self, executor, team_ids))]
+    pub async fn select_with_address_by_ids_unsafe<'e, E>(
+        &self,
+        executor: E,
+        project_id_filter: &Uuid,
+        team_ids: &[Uuid],
+    ) -> Result<Vec<Team>, AppError>
+    where
+        E: sqlx::PgExecutor<'e>,
+    {
+        let query = format!(
+            "SELECT {}
+             FROM team t
+             INNER JOIN address a ON a.id = t.address
+             WHERE t.project_id = $1 AND t.id = ANY($2)",
+            TEAM_ADDRESS_COLUMNS
+        );
+        let rows: Vec<TeamWithAddressRow> = sqlx::query_as(&query)
+            .bind(project_id_filter)
+            .bind(team_ids)
+            .fetch_all(executor)
+            .await
+            .map_err(AppError::from)?;
+        Ok(rows.iter().map(TeamWithAddressRow::to_domain).collect())
     }
 
     #[tracing::instrument(skip(self, executor))]
@@ -500,7 +570,7 @@ impl TeamRepository {
     }
 
     /// Row-locking lookup by token, for the self-service update path.
-    #[tracing::instrument(skip(self, executor))]
+    #[tracing::instrument(skip(self, executor, access_token))]
     pub async fn select_locked_by_token<'e, E>(
         &self,
         executor: E,
@@ -515,24 +585,29 @@ impl TeamRepository {
             "SELECT {}
              FROM team t
              INNER JOIN address a ON a.id = t.address
-             WHERE t.id = $1 AND t.access_token = $2  AND (
-                   t.project_id IN (
-                       SELECT id FROM project WHERE id = $3
-                   )
-               )
+             WHERE t.id = $1 AND t.project_id = $2
              FOR UPDATE OF t",
             TEAM_ADDRESS_COLUMNS
         );
 
         let row: Option<TeamWithAddressRow> = sqlx::query_as(&query)
             .bind(id_filter)
-            .bind(access_token)
             .bind(project_id_filter)
             .fetch_optional(executor)
             .await
             .map_err(AppError::from)?;
 
-        Ok(row.map(|r| r.to_domain()))
+        // Constant-time comparison, see `select_by_token`.
+        Ok(match row {
+            Some(row) => {
+                let team = row.to_domain();
+                token_matches(&team.access_token, access_token).then_some(team)
+            }
+            None => {
+                let _ = token_matches(&"0".repeat(access_token.len().min(256)), access_token);
+                None
+            }
+        })
     }
 
     #[tracing::instrument(skip(self, executor, team_ids))]
@@ -571,33 +646,48 @@ impl TeamRepository {
         id_filter: &Uuid,
         project_id_filter: &Uuid,
         user_id_filter: &str,
-    ) -> Result<(), AppError>
+    ) -> Result<Uuid, AppError>
     where
         E: sqlx::PgExecutor<'e>,
     {
-        let affected = sqlx::query(
+        // Returns the id of the team's address: the caller deletes that row in
+        // the same transaction (nothing else references it).
+        let address = sqlx::query_scalar::<_, Uuid>(
             "DELETE FROM team
              WHERE id = $1
                AND project_id IN (
                    SELECT id FROM project WHERE id = $2 AND user_id = $3
-               )",
+               )
+             RETURNING address",
         )
         .bind(id_filter)
         .bind(project_id_filter)
         .bind(user_id_filter)
-        .execute(executor)
+        .fetch_optional(executor)
         .await
-        .map_err(AppError::from)?
-        .rows_affected();
+        .map_err(AppError::from)?;
 
-        if affected == 0 {
-            return Err(AppError::team_not_found(
-                *id_filter,
-                user_id_filter.to_string(),
-                *project_id_filter,
-            ));
-        }
-        Ok(())
+        address.ok_or_else(|| {
+            AppError::team_not_found(*id_filter, user_id_filter.to_string(), *project_id_filter)
+        })
+    }
+
+    /// Address ids of all teams of a project (to delete them together with
+    /// the project, see `application::project::delete_project`).
+    #[tracing::instrument(skip(self, executor))]
+    pub async fn select_address_ids_for_project<'e, E>(
+        &self,
+        executor: E,
+        project_id_filter: &Uuid,
+    ) -> Result<Vec<Uuid>, AppError>
+    where
+        E: sqlx::PgExecutor<'e>,
+    {
+        sqlx::query_scalar::<_, Uuid>("SELECT address FROM team WHERE project_id = $1")
+            .bind(project_id_filter)
+            .fetch_all(executor)
+            .await
+            .map_err(AppError::from)
     }
 
     /// Updates the mutable participant/contact fields plus the address FK.
@@ -678,7 +768,8 @@ impl TeamRepository {
         E: sqlx::PgExecutor<'e>,
     {
         let affected = sqlx::query(
-            "UPDATE team SET status = 'canceled', canceled_at = $1, cancel_reason = $2, edited = $1
+            "UPDATE team SET status = 'canceled', canceled_at = $1, cancel_reason = $2, edited = $1,
+                 diets = NULL, members = NULL, verify_secret_hash = NULL
              WHERE id = $3",
         )
         .bind(time)
@@ -695,34 +786,82 @@ impl TeamRepository {
         Ok(())
     }
 
-    #[tracing::instrument(skip(self, executor))]
-    pub async fn verify_email_by_token<'e, E>(
+    /// Stores (or, with `None`, deletes) the hash of the secret that is only part of the mail
+    /// link. Only the hash is kept: the secret itself leaves the server in the mail.
+    #[tracing::instrument(skip(self, executor, secret_hash))]
+    pub async fn set_verify_secret_hash<'e, E>(
         &self,
         executor: E,
-        project_id: &Uuid,
         team_id: &Uuid,
-        access_token: &str,
+        secret_hash: Option<&str>,
+    ) -> Result<(), AppError>
+    where
+        E: sqlx::PgExecutor<'e>,
+    {
+        sqlx::query("UPDATE team SET verify_secret_hash = $1 WHERE id = $2")
+            .bind(secret_hash)
+            .bind(team_id)
+            .execute(executor)
+            .await
+            .map_err(AppError::from)?;
+        Ok(())
+    }
+
+    #[tracing::instrument(skip(self, executor))]
+    pub async fn select_verify_secret_hash<'e, E>(
+        &self,
+        executor: E,
+        team_id: &Uuid,
+    ) -> Result<Option<String>, AppError>
+    where
+        E: sqlx::PgExecutor<'e>,
+    {
+        let hash: Option<Option<String>> =
+            sqlx::query_scalar("SELECT verify_secret_hash FROM team WHERE id = $1")
+                .bind(team_id)
+                .fetch_optional(executor)
+                .await
+                .map_err(AppError::from)?;
+        Ok(hash.flatten())
+    }
+
+    /// Marks the mail address as confirmed and burns the secret (it works only once).
+    #[tracing::instrument(skip(self, executor))]
+    pub async fn mark_email_verified<'e, E>(
+        &self,
+        executor: E,
+        team_id: &Uuid,
         time: &DateTime<Utc>,
     ) -> Result<(), AppError>
     where
         E: sqlx::PgExecutor<'e>,
     {
-        let affected = sqlx::query(
-            "UPDATE team SET email_verified_at = $1
-             WHERE id = $2 AND project_id = $3 AND access_token = $4",
+        sqlx::query("UPDATE team SET email_verified_at = $1, verify_secret_hash = NULL WHERE id = $2")
+            .bind(time)
+            .bind(team_id)
+            .execute(executor)
+            .await
+            .map_err(AppError::from)?;
+        Ok(())
+    }
+
+    /// A different mail address is not confirmed yet: forget the confirmation and the secret.
+    #[tracing::instrument(skip(self, executor))]
+    pub async fn reset_email_verification<'e, E>(
+        &self,
+        executor: E,
+        team_id: &Uuid,
+    ) -> Result<(), AppError>
+    where
+        E: sqlx::PgExecutor<'e>,
+    {
+        sqlx::query(
+            "UPDATE team SET email_verified_at = NULL, verify_secret_hash = NULL WHERE id = $1",
         )
-        .bind(time)
         .bind(team_id)
-        .bind(project_id)
-        .bind(access_token)
         .execute(executor)
         .await
-        .map_err(AppError::from)?
-        .rows_affected();
-
-        if affected == 0 {
-            return Err(AppError::team_not_found_by_token());
-        }
+        .map_err(AppError::from)?;
         Ok(())
     }
 

@@ -48,24 +48,6 @@ pub fn routes(app_state: AppState) -> Router<AppState> {
             )),
         )
         .route(
-            "/project/{project_id}/plan_config",
-            get(get::get_plan_config)
-                .layer(from_fn_with_state(
-                    app_state.clone(),
-                    require_permission(USER_ROLE),
-                ))
-                .patch(plan::update_plan_config)
-                .layer(from_fn_with_state(
-                    app_state.clone(),
-                    require_permission(USER_ROLE),
-                ))
-                .delete(plan::delete_plan_config)
-                .layer(from_fn_with_state(
-                    app_state.clone(),
-                    require_permission(USER_ROLE),
-                )),
-        )
-        .route(
             "/project/{project_id}/team/{team_id}/plan",
             get(get::get_team_plan),
         )

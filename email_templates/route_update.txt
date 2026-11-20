@@ -2,6 +2,8 @@
 
 {{intro_prefix}} {{team_name}}{{intro_suffix}}
 
-{{#each stops}}{{@index}}. {{course_name}} — {{course_time}}{{time_suffix}}: {{#if is_host}}{{role_host_label}}{{/if}}{{#if is_guest}}{{role_guest_label}}{{/if}} — {{host_team_name}}, {{address_text}}
-{{/each}}
+{{#each stops}}{{order}}. {{course_name}}, {{course_time}}{{time_suffix}}
+   {{#if is_host}}{{role_host_label}}{{/if}}{{#if is_guest}}{{role_guest_label}}{{/if}}: {{host_team_name}}, {{address_text}}
+{{/each}}{{#if has_no_stops}}{{no_stops_text}}
+{{/if}}
 {{button_label}}: {{deeplink_url}}

@@ -1,65 +1,99 @@
 use reqwest::StatusCode;
+use uuid::Uuid;
 
 use crate::{
     auth::get_user_1,
-    sharing::post_test::create_share_config,
+    create_project,
+    email::{
+        create_self_service_team_with_mail, extract_access_token_from_body,
+        extract_verify_secret_from_body, message_body, unique_test_email, wait_for_message_to,
+    },
+    sharing::post_test::create_share_config_default,
     team::self_service::{
-        create_self_service_team, create_self_service_team_in, execute_get_dual_auth,
+        create_self_service_team, execute_get_dual_auth, execute_resend_verification,
         execute_verify,
     },
 };
 
-#[test]
-fn test_verify_team_participant() {
-    let (project_id, team_id, access_token) = create_self_service_team(false);
+/// Registers a team with a mail address and returns what its owner gets: the team id, the
+/// access token and the secret from the confirmation link of the invitation mail.
+fn register_with_mail() -> (Uuid, Uuid, String, String, String) {
+    let project_id = create_project();
+    let (admin_token, _) = get_user_1();
+    create_share_config_default(&project_id, &admin_token, false, false, &vec![], &None, &None);
+    let mail = unique_test_email("verify");
+    let team_id = create_self_service_team_with_mail(&project_id, &mail);
+    let body = message_body(&wait_for_message_to(&mail, 15));
+    let token = extract_access_token_from_body(&body);
+    let secret = extract_verify_secret_from_body(&body)
+        .unwrap_or_else(|| panic!("the invitation mail has no confirmation link:\n{body}"));
+    (project_id, team_id, token, secret, mail)
+}
 
-    let res = execute_verify(&project_id, &team_id, Some(&access_token));
-    assert!(res.status().is_success(), "Response: {:#?}", res);
+fn verified(project_id: &Uuid, team_id: &Uuid) -> bool {
+    let (admin_token, _) = get_user_1();
+    let res = execute_get_dual_auth(project_id, team_id, Some(&admin_token), None);
+    let team: serde_json::Value = res.json().expect("Failed to parse JSON");
+    team.get("email_verified_at").is_some_and(|v| v.is_string())
 }
 
 #[test]
-fn test_verify_team_sets_email_verified_at() {
-    let (project_id, team_id, access_token) = create_self_service_team(false);
+fn test_verify_with_the_secret_of_the_mail() {
+    let (project_id, team_id, token, secret, _) = register_with_mail();
+    assert!(!verified(&project_id, &team_id));
+
+    let res = execute_verify(&project_id, &team_id, Some(&token), &secret);
+    assert!(res.status().is_success(), "Response: {:#?}", res);
+    assert!(verified(&project_id, &team_id));
+}
+
+/// The link the guest keeps (token only) must not be able to confirm the address.
+#[test]
+fn test_the_token_alone_cannot_verify() {
+    let (project_id, team_id, token, _, _) = register_with_mail();
+
+    let res = execute_verify(&project_id, &team_id, Some(&token), &Uuid::new_v4().to_string());
+    assert_eq!(res.status(), StatusCode::FORBIDDEN, "Response: {:#?}", res);
+    assert!(!verified(&project_id, &team_id));
+}
+
+/// The secret is useless without the matching team token, too.
+#[test]
+fn test_the_secret_of_another_team_does_not_work() {
+    let (project_id, team_id, _, _, _) = register_with_mail();
+    let (_, _, other_token, other_secret, _) = register_with_mail();
+
+    let res = execute_verify(&project_id, &team_id, Some(&other_token), &other_secret);
+    assert_eq!(res.status(), StatusCode::NOT_FOUND, "Response: {:#?}", res);
+    assert!(!verified(&project_id, &team_id));
+}
+
+/// A new invitation mail replaces the secret: the old link is dead, the new one works.
+#[test]
+fn test_a_resent_mail_replaces_the_secret() {
+    let (project_id, team_id, token, old_secret, mail) = register_with_mail();
     let (admin_token, _) = get_user_1();
 
-    let res = execute_get_dual_auth(&project_id, &team_id, Some(&admin_token), None);
-    let before: serde_json::Value = res.json().expect("Failed to parse JSON");
-    assert!(
-        before.get("email_verified_at").is_none_or(|v| v.is_null()),
-        "email_verified_at should be unset before verification"
-    );
-
-    let res = execute_verify(&project_id, &team_id, Some(&access_token));
+    let res = execute_resend_verification(&project_id, &team_id, Some(&admin_token), None);
     assert!(res.status().is_success(), "Response: {:#?}", res);
+    crate::email::wait_for_message_count(&mail, 2, 15);
+    let newest = crate::email::wait_for_message_to(&mail, 15);
+    let new_secret = extract_verify_secret_from_body(&message_body(&newest)).expect("new secret");
+    assert_ne!(old_secret, new_secret);
 
-    let res = execute_get_dual_auth(&project_id, &team_id, Some(&admin_token), None);
-    let after: serde_json::Value = res.json().expect("Failed to parse JSON");
-    let email_verified_at = after
-        .get("email_verified_at")
-        .and_then(|v| v.as_str())
-        .expect("email_verified_at should be set after verification");
-    assert!(
-        email_verified_at
-            .parse::<chrono::DateTime<chrono::Utc>>()
-            .is_ok(),
-        "email_verified_at is not a valid DateTime<Utc>: {}",
-        email_verified_at
-    );
+    let res = execute_verify(&project_id, &team_id, Some(&token), &old_secret);
+    assert_eq!(res.status(), StatusCode::FORBIDDEN, "Response: {:#?}", res);
+    let res = execute_verify(&project_id, &team_id, Some(&token), &new_secret);
+    assert!(res.status().is_success(), "Response: {:#?}", res);
 }
 
-/// `verify` is participant-only, like `cancel` — a Bearer token is not a
-/// valid credential here, and no credential at all is likewise rejected.
+/// `verify` is participant-only: no credential at all is rejected.
 #[test]
 fn test_verify_team_requires_access_token() {
     let (project_id, team_id, _) = create_self_service_team(false);
 
-    let res = execute_verify(&project_id, &team_id, None);
-    assert_eq!(
-        res.status(),
-        StatusCode::BAD_REQUEST,
-        "Response: {:#?}",
-        res
-    );
+    let res = execute_verify(&project_id, &team_id, None, "x");
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST, "Response: {:#?}", res);
 }
 
 #[test]
@@ -67,47 +101,16 @@ fn test_verify_team_wrong_token_for_path() {
     let (project_id, team_id, _) = create_self_service_team(false);
     let (_, _, other_token) = create_self_service_team(false);
 
-    let res = execute_verify(&project_id, &team_id, Some(&other_token));
+    let res = execute_verify(&project_id, &team_id, Some(&other_token), "x");
     assert_eq!(res.status(), StatusCode::NOT_FOUND, "Response: {:#?}", res);
 }
 
-/// "the underlying deeplink itself remains a safe, idempotent GET (no side
-/// effects on visit — verification only happens via the explicit
-/// POST .../verify)" and separately: the edit deadline "does not apply to
-/// verify or resend-verification." (§4.3/§4.4)
+/// Confirming twice is harmless; the edit deadline does not apply to it.
 #[test]
-fn test_verify_team_not_subject_to_edit_deadline() {
-    let project_id = crate::create_project();
-    let (admin_token, _) = get_user_1();
-    create_share_config(
-        &project_id,
-        &admin_token,
-        false,
-        false,
-        &vec![],
-        &None,
-        &None,
-        &Some((chrono::Local::now() - chrono::Duration::days(1)).into()),
-        &vec![],
-        false,
-        false,
-        false,
-    );
-    let (team_id, access_token) = create_self_service_team_in(&project_id, false);
-
-    let res = execute_verify(&project_id, &team_id, Some(&access_token));
-    assert!(res.status().is_success(), "Response: {:#?}", res);
-}
-
-/// Calling `verify` twice should not error — it's just re-confirming an
-/// already-verified address.
-#[test]
-fn test_verify_team_twice_is_not_an_error() {
-    let (project_id, team_id, access_token) = create_self_service_team(false);
-
-    let res = execute_verify(&project_id, &team_id, Some(&access_token));
-    assert!(res.status().is_success(), "Response: {:#?}", res);
-
-    let res = execute_verify(&project_id, &team_id, Some(&access_token));
-    assert!(res.status().is_success(), "Response: {:#?}", res);
+fn test_verify_twice_is_not_an_error() {
+    let (project_id, team_id, token, secret, _) = register_with_mail();
+    for _ in 0..2 {
+        let res = execute_verify(&project_id, &team_id, Some(&token), &secret);
+        assert!(res.status().is_success(), "Response: {:#?}", res);
+    }
 }

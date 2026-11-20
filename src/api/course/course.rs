@@ -1,17 +1,17 @@
 use axum::{
-    extract::{Path, State},
     Extension,
+    extract::{Path, State},
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use validator::Validate;
 
 use crate::{
-    api::{auth::Claims, validated_json::ValidatedJson, TIME_REGEX},
+    AppState,
+    api::{TIME_REGEX, auth::Claims, validated_json::ValidatedJson},
     application::course,
     domain::Course,
     error::AppError,
-    AppState,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize, Validate)]
@@ -53,7 +53,7 @@ impl CourseUpdateDTO {
 }
 
 /// Create course for Project project
-#[tracing::instrument(skip(claims, state))]
+#[tracing::instrument(skip(claims, state, payload))]
 pub(super) async fn create_course(
     Extension(claims): Extension<Claims>,
     State(mut state): State<AppState>,
@@ -69,7 +69,7 @@ pub(super) async fn create_course(
 }
 
 /// Update course for Project project
-#[tracing::instrument(skip(claims, state))]
+#[tracing::instrument(skip(claims, state, payload))]
 pub(super) async fn update_course(
     Extension(claims): Extension<Claims>,
     State(mut state): State<AppState>,

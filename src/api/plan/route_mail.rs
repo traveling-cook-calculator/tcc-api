@@ -23,7 +23,7 @@ pub struct RouteMailTriggerRequestDTO {
     pub sent_to_team_ids: Vec<Uuid>,
 }
 
-#[tracing::instrument(skip(claims, state))]
+#[tracing::instrument(skip(claims, state, payload))]
 pub(super) async fn send_route_mails(
     Extension(claims): Extension<Claims>,
     State(mut state): State<AppState>,

@@ -87,9 +87,19 @@ async fn perform_readiness_checks(state: &mut AppState) -> Vec<HealthCheckResult
         Err(_) => checks.push(HealthCheckResult::down("database")),
     }
 
-    match state.auth.health_check().await {
+    // answered from the key cache, never calls the auth server
+    match state.auth.health_check() {
         Ok(_) => checks.push(HealthCheckResult::up("auth_server")),
         Err(_) => checks.push(HealthCheckResult::down("auth_server")),
+    }
+
+    // During a rolling update the pod finishes its requests but takes no new
+    // ones: the load balancer sees "not ready" and stops sending traffic.
+    if state
+        .shutting_down
+        .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        checks.push(HealthCheckResult::down("shutting_down"));
     }
 
     checks

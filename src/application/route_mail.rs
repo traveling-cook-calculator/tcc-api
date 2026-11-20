@@ -13,8 +13,8 @@ use crate::{
     domain::team::TeamStatus,
     error::AppError,
     infrastructure::db::{
-        ProjectRepository, email_outbox::EmailOutboxRepository, plan::PlanRepository,
-        team::TeamRepository,
+        ProjectRepository, design::DesignRepository, email_outbox::EmailOutboxRepository,
+        plan::PlanRepository, team::TeamRepository,
     },
 };
 
@@ -29,6 +29,15 @@ pub async fn trigger_route_mails(
     let project = ProjectRepository
         .select(&mut *tx, project_id, user_id)
         .await?;
+
+    // The mails show the plan in the look of the chosen design, and the teams can only open
+    // their plan once there is one: no design, no route mails.
+    if !DesignRepository.has_active(&mut *tx, project_id).await? {
+        return Err(AppError::unprocessable(
+            "choose a design for the plan before sending route mails",
+        ));
+    }
+
     let team_list = TeamRepository
         .select_by_ids_for_project(&mut *tx, project_id, team_id_list)
         .await?;
@@ -76,13 +85,21 @@ pub async fn trigger_route_mails(
         let route_update_mail = RouteUpdateMail {
             team_name: team.name.clone(),
             project_name: project.name.clone(),
+            project_id: Some(project.id),
         };
 
         let context = to_value(route_update_mail)?;
 
         let now = Utc::now();
         EmailOutboxRepository
-            .insert(&mut *tx, &mail, EmailType::RouteUpdate, &context, &now)
+            .insert(
+                &mut *tx,
+                &team.id,
+                &mail,
+                EmailType::RouteUpdate,
+                &context,
+                &now,
+            )
             .await?;
     }
     tx.commit().await?;

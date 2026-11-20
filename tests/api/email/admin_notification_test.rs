@@ -39,7 +39,9 @@ fn test_admin_notified_on_review_trigger() {
         &None,
         &None,
         &vec!["mail".to_string()],
-        true, // notify_admin_on_review
+        true,  // notify_admin_on_review
+        false, // notify_admin_on_create
+        false, // notify_admin_on_cancel
     );
     let (team_id, access_token) = create_self_service_team_in(&project_id, false);
 
@@ -80,6 +82,8 @@ fn test_admin_not_notified_when_toggle_off() {
         &None,
         &vec!["mail".to_string()],
         false, // notify_admin_on_review = off
+        false,
+        false,
     );
     let (team_id, access_token) = create_self_service_team_in(&project_id, false);
 
@@ -113,7 +117,9 @@ fn test_admin_notified_on_cancellation() {
         &None,
         &None,
         &vec![],
-        true, // notify_admin_on_review
+        false, // notify_admin_on_review
+        false, // notify_admin_on_create
+        true,  // notify_admin_on_cancel
     );
     let (team_id, access_token) = create_self_service_team_in(&project_id, false);
 
@@ -128,11 +134,3 @@ fn test_admin_notified_on_cancellation() {
 
     wait_for_message_to(&admin_email, 15);
 }
-
-// Note: the feature MD also states admin_notification emails are "always
-// English, regardless of plan_config.language" (§4.8). We didn't write a
-// test asserting on that specifically — doing so honestly would require
-// knowing actual English/German translated strings from the (not
-// provided) template files, and comparing byte-level differences (as in
-// email::language_test) doesn't distinguish "always English" from "always
-// some other fixed language". Flagging as untested rather than guessing.

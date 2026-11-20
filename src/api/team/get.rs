@@ -20,7 +20,7 @@ use crate::{
         common::AddressDTO,
     },
     application::team,
-    domain::team::{Team, TeamSortOption, TeamStatus},
+    domain::team::{MAX_GUEST_VERIFICATION_RESENDS, Team, TeamSortOption, TeamStatus},
     error::AppError,
 };
 
@@ -146,6 +146,71 @@ impl IntoResponse for TeamDTO {
     }
 }
 
+/// What the team itself (access token) gets to see of its record. Deliberately slimmer than
+/// `TeamDTO`: no organiser id (`created_by_user`), no internal route hash, and not its own
+/// token again.
+#[derive(Debug, Clone, Serialize)]
+pub struct TeamSelfDTO {
+    pub id: Uuid,
+    pub project_id: Uuid,
+    pub name: String,
+    pub address: AddressDTO,
+    pub mail: Option<String>,
+    pub phone: Option<String>,
+    pub members: Option<u32>,
+    pub diets: Option<String>,
+    pub created: DateTime<Utc>,
+    pub edited: DateTime<Utc>,
+    pub status: TeamStatusDTO,
+    pub canceled_at: Option<DateTime<Utc>>,
+    pub cancel_reason: Option<String>,
+    /// `None` while the mail address is not confirmed (or there is no address).
+    pub email_verified_at: Option<DateTime<Utc>>,
+    /// How often the team may still ask for the invitation mail again (the page disables its
+    /// button at 0 instead of sending a request that would be refused).
+    pub verification_resends_left: u8,
+}
+
+impl TeamSelfDTO {
+    pub fn from_domain(team: Team) -> Self {
+        TeamSelfDTO {
+            id: team.id,
+            project_id: team.project_id,
+            name: team.name,
+            address: AddressDTO::from_domain(team.address),
+            mail: team.mail,
+            phone: team.phone,
+            members: team.members,
+            diets: team.diets,
+            created: team.created,
+            edited: team.edited,
+            status: TeamStatusDTO::from_domain(team.status),
+            canceled_at: team.canceled_at,
+            cancel_reason: team.cancel_reason,
+            email_verified_at: team.email_verified_at,
+            verification_resends_left: u8::try_from(
+                MAX_GUEST_VERIFICATION_RESENDS.saturating_sub(team.verification_resend_count),
+            )
+            .unwrap_or(0),
+        }
+    }
+}
+
+/// The organiser gets the full record, the team its own slim view.
+pub enum TeamResponse {
+    Admin(TeamDTO),
+    Participant(TeamSelfDTO),
+}
+
+impl IntoResponse for TeamResponse {
+    fn into_response(self) -> Response {
+        match self {
+            TeamResponse::Admin(team) => team.into_response(),
+            TeamResponse::Participant(team) => (StatusCode::OK, Json(team)).into_response(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct TeamMetaDTO {
     pub id: Uuid,
@@ -246,10 +311,10 @@ pub(super) async fn get_team(
     Path((project_id, team_id)): Path<(Uuid, Uuid)>,
     auth: Option<TypedHeader<Authorization<Bearer>>>,
     headers: HeaderMap,
-) -> Result<TeamDTO, AppError> {
-    if let Some(user_id) = get_user_id(&auth, &state.auth)? {
+) -> Result<TeamResponse, AppError> {
+    if let Some(user_id) = get_user_id(&auth, &state.auth).await? {
         let team = team::get(&state.db, &project_id, &user_id, &team_id).await?;
-        Ok(TeamDTO::from_domain(team))
+        Ok(TeamResponse::Admin(TeamDTO::from_domain(team)))
     } else {
         let access_token = headers
             .get(ACCESS_TOKEN_HEADER)
@@ -258,6 +323,6 @@ pub(super) async fn get_team(
 
         let team = team::get_by_token(&state.db, &project_id, &team_id, access_token).await?;
 
-        Ok(TeamDTO::from_domain(team))
+        Ok(TeamResponse::Participant(TeamSelfDTO::from_domain(team)))
     }
 }

@@ -6,7 +6,8 @@ use crate::{
     domain::{
         audit_log::{
             AuditAction::{self},
-            AuditActorType, CanceledEntry, CreatedEntry, ResendVerificationMailEntry, UpdateEntry,
+            AuditActorType, CanceledEntry, CreatedEntry, EmailVerifiedEntry,
+            ResendVerificationMailEntry, UpdateEntry,
         },
         mail::{AdminNotificationMail, AdminNotificationReason, EmailType, InvitationMail},
         team::{
@@ -19,8 +20,8 @@ use crate::{
         Database,
         db::{
             ProjectRepository, address::AddressRepository, audit_log::AuditLogRepository,
-            email_outbox::EmailOutboxRepository, plan::PlanRepository, sharing::ShareRepository,
-            team::TeamRepository,
+            email_outbox::EmailOutboxRepository, plan::PlanRepository,
+            retention::RetentionRepository, sharing::ShareRepository, team::TeamRepository,
         },
     },
 };
@@ -116,7 +117,7 @@ pub async fn get(
         .await
 }
 
-#[tracing::instrument(skip(db))]
+#[tracing::instrument(skip(db, access_token))]
 pub async fn get_by_token(
     db: &Database,
     project_id: &Uuid,
@@ -127,6 +128,53 @@ pub async fn get_by_token(
     TeamRepository
         .select_by_token(&mut *tx, project_id, team_id, access_token)
         .await
+}
+
+/// At most this many invitation mails per address and hour (see
+/// `count_recent_invitations`). Set once at startup from the configuration
+/// (`INVITATIONS_PER_ADDRESS_PER_HOUR`, lifted by `DISABLE_RATE_LIMIT`).
+static MAX_INVITATIONS_PER_ADDRESS_PER_HOUR: std::sync::atomic::AtomicI64 =
+    std::sync::atomic::AtomicI64::new(5);
+
+pub fn configure_invitation_limit(per_hour: i64) {
+    MAX_INVITATIONS_PER_ADDRESS_PER_HOUR.store(per_hour, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// A fresh secret for the confirmation link and its hash. The secret goes into the mail, only
+/// the hash is stored.
+fn new_verify_secret() -> (String, String) {
+    let secret = Uuid::new_v4().to_string();
+    let hash = hash_secret(&secret);
+    (secret, hash)
+}
+
+fn hash_secret(secret: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(secret.as_bytes()))
+}
+
+fn secret_matches(stored_hash: &str, provided_secret: &str) -> bool {
+    use subtle::ConstantTimeEq;
+    stored_hash
+        .as_bytes()
+        .ct_eq(hash_secret(provided_secret).as_bytes())
+        .into()
+}
+
+/// Abuse protection: the registration is public, so an address is not proven to belong to the
+/// person who enters it. Only this many invitation mails go to one address per hour.
+async fn ensure_invitation_allowed(
+    conn: &mut sqlx::PgConnection,
+    mail: &str,
+    now: &chrono::DateTime<Utc>,
+) -> Result<(), AppError> {
+    let recent = EmailOutboxRepository
+        .count_recent_invitations(&mut *conn, mail, &(*now - chrono::Duration::hours(1)))
+        .await?;
+    if recent >= MAX_INVITATIONS_PER_ADDRESS_PER_HOUR.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err(AppError::too_many_requests(3600));
+    }
+    Ok(())
 }
 
 pub async fn create(db: &Database, user_id: Option<&str>, data: &Team) -> Result<(), AppError> {
@@ -161,6 +209,7 @@ pub async fn create(db: &Database, user_id: Option<&str>, data: &Team) -> Result
 
     // Participants (everyone except the project owner) must pass the share
     // configuration checks. Owners skip them.
+    let mut verify_secret_hash: Option<String> = None;
     let participant_context = if is_owner {
         None
     } else {
@@ -168,9 +217,14 @@ pub async fn create(db: &Database, user_id: Option<&str>, data: &Team) -> Result
         let share_config = ShareRepository.select(&mut *tx, &data.project_id).await?;
 
         check_share_config(data, &share_config, true)?;
+        ensure_fields_allowed(data, None, &share_config)?;
 
+        // Canceled teams have given their place back.
         if let Some(max_teams) = share_config.max_teams {
-            if team_count >= max_teams {
+            let active = TeamRepository
+                .count_not_canceled_for_project(&mut *tx, &data.project_id)
+                .await?;
+            if active >= max_teams {
                 return Err(AppError::team_limit_reached(max_teams, data.project_id));
             }
         }
@@ -206,6 +260,7 @@ pub async fn create(db: &Database, user_id: Option<&str>, data: &Team) -> Result
             if share_config.notify_admin_on_create {
                 let context = AdminNotificationMail {
                     project_name: project.name.clone(),
+                    project_id: Some(project.id),
                     team_name: team.name.clone(),
                     reason: AdminNotificationReason::TeamRegestration,
                 };
@@ -213,6 +268,7 @@ pub async fn create(db: &Database, user_id: Option<&str>, data: &Team) -> Result
                 EmailOutboxRepository
                     .insert(
                         &mut *tx,
+                        &team.id,
                         &admin_mail,
                         EmailType::AdminNotification,
                         &context,
@@ -228,16 +284,22 @@ pub async fn create(db: &Database, user_id: Option<&str>, data: &Team) -> Result
         }
 
         if let Some(team_mail) = team.mail.clone() {
+            ensure_invitation_allowed(&mut tx, &team_mail, &now).await?;
+            let (secret, hash) = new_verify_secret();
+            verify_secret_hash = Some(hash);
             EmailOutboxRepository
                 .insert(
                     &mut *tx,
+                    &team.id,
                     &team_mail,
                     EmailType::Invitation,
                     &InvitationMail {
                         team_name: team.name.clone(),
                         project_name: project.name.clone(),
+                        project_id: Some(project.id),
                         access_token: team.access_token.clone(),
                         require_email_verification: share_config.require_email_verification,
+                        verify_secret: Some(secret),
                     },
                     &now,
                 )
@@ -251,6 +313,11 @@ pub async fn create(db: &Database, user_id: Option<&str>, data: &Team) -> Result
 
     AddressRepository.insert(&mut *tx, &team.address).await?;
     TeamRepository.insert(&mut *tx, &team).await?;
+    if let Some(hash) = &verify_secret_hash {
+        TeamRepository
+            .set_verify_secret_hash(&mut *tx, &team.id, Some(hash))
+            .await?;
+    }
 
     let actor_type = if is_owner {
         AuditActorType::Admin
@@ -285,10 +352,9 @@ fn check_share_config(
     let deadline_opt = if is_creation {
         share_config.registration_deadline
     } else {
-        if team.email_verified_at.is_none() && share_config.require_email_verification {
-            return Err(AppError::team_is_not_verified());
-        }
-
+        // An unconfirmed address does not lock the team: a wrong address has to be correctable
+        // (and the team cancelable). `require_email_verification` is a matter of the organiser's
+        // admission, the team is told so on its page.
         share_config.edit_deadline
     };
 
@@ -301,7 +367,7 @@ fn check_share_config(
     for required_field in &share_config.required_fields {
         if !team.has_field(required_field) {
             return Err(AppError::missing_required_field(
-                required_field.clone(),
+                *required_field,
                 team.project_id,
             ));
         }
@@ -310,15 +376,42 @@ fn check_share_config(
     Ok(())
 }
 
+/// A guest may only enter what the organiser allowed. `existing` is what the team already
+/// holds (nothing for a new team): a detail that is not allowed may stay as it is, but not
+/// be set or changed.
+fn ensure_fields_allowed(
+    candidate: &Team,
+    existing: Option<&Team>,
+    share_config: &ShareTeamConfig,
+) -> Result<(), AppError> {
+    let unchanged = |field: RequiredField| -> bool {
+        match field {
+            RequiredField::Mail => candidate.mail == existing.and_then(|team| team.mail.clone()),
+            RequiredField::Phone => candidate.phone == existing.and_then(|team| team.phone.clone()),
+            RequiredField::Members => candidate.members == existing.and_then(|team| team.members),
+            RequiredField::Diets => candidate.diets == existing.and_then(|team| team.diets.clone()),
+        }
+    };
+    for field in [
+        RequiredField::Mail,
+        RequiredField::Phone,
+        RequiredField::Members,
+        RequiredField::Diets,
+    ] {
+        if !share_config.allows(field) && !unchanged(field) {
+            return Err(AppError::bad_request(format!(
+                "'{field}' may not be entered for this project"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Admin update of a team's master data.
 ///
 /// `new_status` is the status submitted by the admin. If it is `None`, the
 /// existing status is kept unchanged (a status is never reset implicitly).
-pub async fn update(
-    db: &mut Database,
-    user_id: &str,
-    data: &Team,
-) -> Result<(), AppError> {
+pub async fn update(db: &mut Database, user_id: &str, data: &Team) -> Result<(), AppError> {
     let mut tx = db.pool.begin().await?;
     let now = Utc::now();
 
@@ -353,6 +446,13 @@ pub async fn update(
     }
 
     TeamRepository.update_fields(&mut *tx, &team).await?;
+    if data.mail != existing.mail {
+        // A different address has not been confirmed. The organiser can send the invitation
+        // (with a new confirmation link) from the team's page.
+        TeamRepository
+            .reset_email_verification(&mut *tx, &team.id)
+            .await?;
+    }
 
     let changed_fields = team.get_changed_fields(&existing);
 
@@ -393,7 +493,8 @@ pub async fn update_by_token(
 
     let share_config = ShareRepository.select(&mut *tx, &data.project_id).await?;
 
-    check_share_config(&data, &share_config, false)?;
+    check_share_config(data, &share_config, false)?;
+    ensure_fields_allowed(data, Some(&existing), &share_config)?;
 
     let mut team = existing.clone();
     team.name = data.name.clone();
@@ -403,9 +504,11 @@ pub async fn update_by_token(
     team.members = data.members.clone();
     team.diets = data.diets.clone();
 
+    // Only details the organiser lets the guest enter can put the team into review.
     let needs_review = share_config
         .review_trigger_fields
         .iter()
+        .filter(|field| share_config.allows(**field))
         .any(|field| match field {
             RequiredField::Mail => data.mail != existing.mail,
             RequiredField::Phone => data.phone != existing.phone,
@@ -429,6 +532,42 @@ pub async fn update_by_token(
 
     TeamRepository.update_fields(&mut *tx, &team).await?;
 
+    let project = ProjectRepository
+        .select_unsafe(&mut *tx, &data.project_id)
+        .await?;
+
+    if data.mail != existing.mail {
+        // The new address is not confirmed. A mail with a new confirmation link goes there; the
+        // old link stops working.
+        TeamRepository
+            .reset_email_verification(&mut *tx, &team.id)
+            .await?;
+        if let Some(new_mail) = &team.mail {
+            ensure_invitation_allowed(&mut tx, new_mail, &now).await?;
+            let (secret, hash) = new_verify_secret();
+            TeamRepository
+                .set_verify_secret_hash(&mut *tx, &team.id, Some(&hash))
+                .await?;
+            EmailOutboxRepository
+                .insert(
+                    &mut *tx,
+                    &team.id,
+                    new_mail,
+                    EmailType::Invitation,
+                    &InvitationMail {
+                        team_name: team.name.clone(),
+                        project_name: project.name.clone(),
+                        project_id: Some(project.id),
+                        access_token: team.access_token.clone(),
+                        require_email_verification: share_config.require_email_verification,
+                        verify_secret: Some(secret),
+                    },
+                    &now,
+                )
+                .await?;
+        }
+    }
+
     let changed_fields = team.get_changed_fields(&existing);
 
     AuditLogRepository
@@ -448,13 +587,10 @@ pub async fn update_by_token(
         return Ok(());
     }
 
-    let project = ProjectRepository
-        .select_unsafe(&mut *tx, &data.project_id)
-        .await?;
-
     if let Some(admin_mail) = project.admin_notification_email {
         let context = AdminNotificationMail {
             project_name: project.name.clone(),
+            project_id: Some(project.id),
             team_name: team.name.clone(),
             reason: AdminNotificationReason::TeamUpdate,
         };
@@ -462,6 +598,7 @@ pub async fn update_by_token(
         EmailOutboxRepository
             .insert(
                 &mut *tx,
+                &team.id,
                 &admin_mail,
                 EmailType::AdminNotification,
                 &context,
@@ -487,8 +624,19 @@ pub async fn delete(
     let mut tx = db.pool.begin().await?;
     let now = Utc::now();
 
-    TeamRepository
+    let address_id = TeamRepository
         .delete(&mut *tx, team_id, project_id, user_id)
+        .await?;
+    // The team's address is referenced by nothing else; its queued/sent mails
+    // hold the recipient address and the team token.
+    AddressRepository.delete(&mut *tx, &address_id).await?;
+    EmailOutboxRepository
+        .delete_for_team(&mut *tx, team_id)
+        .await?;
+    // The audit entries outlive the team (who changed what, when), but they
+    // hold the old and new values of personal data: those are removed now.
+    RetentionRepository
+        .redact_audit_of_teams(&mut *tx, &[*team_id])
         .await?;
 
     PlanRepository
@@ -529,8 +677,20 @@ pub async fn cancel_by_token(
         return Err(AppError::deadline_exceeded(deadline, *project_id));
     }
 
+    // The team keeps nothing but what the organiser needs to get in touch (name, mail, phone,
+    // the reason): diets, members and the address are deleted right away. `update_cancel` clears
+    // diets and members; the address row stays (it is referenced) but is emptied.
     TeamRepository
         .update_cancel(&mut *tx, &existing.id, &now, reason)
+        .await?;
+    AddressRepository
+        .update(
+            &mut *tx,
+            &crate::domain::address::Address {
+                id: existing.address.id,
+                ..crate::domain::address::Address::default()
+            },
+        )
         .await?;
 
     AuditLogRepository
@@ -561,6 +721,7 @@ pub async fn cancel_by_token(
     if let Some(admin_mail) = project.admin_notification_email {
         let context = AdminNotificationMail {
             project_name: project.name.clone(),
+            project_id: Some(project.id),
             team_name: existing.name.clone(),
             reason: AdminNotificationReason::TeamCanceled,
         };
@@ -568,6 +729,7 @@ pub async fn cancel_by_token(
         EmailOutboxRepository
             .insert(
                 &mut *tx,
+                &existing.id,
                 &admin_mail,
                 EmailType::AdminNotification,
                 &context,
@@ -584,21 +746,76 @@ pub async fn cancel_by_token(
     Ok(())
 }
 
-pub async fn verify_email_by_token(
+/// Confirms the mail address of a team. Needs BOTH the team's access token and the secret that
+/// only the mail link carries: the token alone (the link the guest keeps) does not prove that
+/// the guest can read the mailbox.
+pub async fn verify_email(
     db: &mut Database,
     project_id: &Uuid,
     team_id: &Uuid,
     access_token: &str,
+    secret: &str,
 ) -> Result<(), AppError> {
     let mut tx = db.pool.begin().await?;
     let now = Utc::now();
+
+    let team = TeamRepository
+        .select_locked_by_token(&mut *tx, team_id, project_id, access_token)
+        .await?
+        .ok_or(AppError::team_not_found_by_token())?;
+
+    if team.status == TeamStatus::Canceled {
+        return Err(AppError::team_canceled());
+    }
+    // Nothing to do (and nothing to learn from the secret) once it is confirmed.
+    if team.email_verified_at.is_some() {
+        return Ok(());
+    }
+
+    let stored = TeamRepository
+        .select_verify_secret_hash(&mut *tx, team_id)
+        .await?;
+    let valid = match &stored {
+        Some(hash) => secret_matches(hash, secret),
+        None => {
+            // Same work as a real comparison.
+            let _ = secret_matches(&hash_secret("none"), secret);
+            false
+        }
+    };
+    if !valid {
+        return Err(AppError::forbidden(
+            "the confirmation link is invalid or has been replaced by a newer mail",
+        ));
+    }
+
+    ensure_audit_log_capacity(&mut *tx, team_id).await?;
     TeamRepository
-        .verify_email_by_token(&mut *tx, project_id, team_id, access_token, &now)
+        .mark_email_verified(&mut *tx, team_id, &now)
+        .await?;
+    AuditLogRepository
+        .insert(
+            &mut *tx,
+            team_id,
+            AuditActorType::Participant,
+            None,
+            AuditAction::EmailVerified,
+            &EmailVerifiedEntry {},
+            &now,
+        )
         .await?;
     tx.commit().await?;
     Ok(())
 }
 
+/// Sends the invitation mail of a team again.
+///
+/// * Organiser: always possible (also after the mail was confirmed), not limited in number.
+/// * Guest (access token): only while the address is unconfirmed, at most 3 times, and within
+///   the per-address hourly limit.
+///
+/// While the address is unconfirmed every mail carries a NEW confirmation secret (the previous
+/// link stops working); once it is confirmed the mail only holds the team link.
 pub async fn request_verification_resend(
     db: &mut Database,
     project_id: &Uuid,
@@ -641,8 +858,21 @@ pub async fn request_verification_resend(
         return Err(AppError::missing_header(ACCESS_TOKEN_HEADER.to_string()));
     };
 
-    if !is_admin && team.verification_resend_count >= 3 {
-        return Err(AppError::verification_resend_limit_reached(team.id));
+    if team.status == TeamStatus::Canceled {
+        return Err(AppError::team_canceled());
+    }
+
+    let already_verified = team.email_verified_at.is_some();
+
+    if !is_admin {
+        if already_verified {
+            return Err(AppError::bad_request(
+                "the mail address has already been confirmed",
+            ));
+        }
+        if team.verification_resend_count >= crate::domain::team::MAX_GUEST_VERIFICATION_RESENDS {
+            return Err(AppError::verification_resend_limit_reached(team.id));
+        }
     }
 
     ensure_audit_log_capacity(&mut *tx, &team.id).await?;
@@ -654,10 +884,21 @@ pub async fn request_verification_resend(
     };
 
     if !is_admin {
+        ensure_invitation_allowed(&mut tx, &team_mail, &now).await?;
         TeamRepository
             .increment_resend_count_by_token(&mut *tx, team_id)
             .await?;
     }
+
+    let verify_secret = if already_verified {
+        None
+    } else {
+        let (secret, hash) = new_verify_secret();
+        TeamRepository
+            .set_verify_secret_hash(&mut *tx, &team.id, Some(&hash))
+            .await?;
+        Some(secret)
+    };
 
     let actor = if is_admin {
         AuditActorType::Admin
@@ -685,13 +926,16 @@ pub async fn request_verification_resend(
     EmailOutboxRepository
         .insert(
             &mut *tx,
+            &team.id,
             &team_mail,
             EmailType::Invitation,
             &InvitationMail {
                 team_name: team.name.clone(),
                 project_name: project.name.clone(),
+                project_id: Some(project.id),
                 access_token: team.access_token.clone(),
                 require_email_verification: share_config.require_email_verification,
+                verify_secret,
             },
             &now,
         )

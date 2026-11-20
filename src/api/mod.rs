@@ -2,12 +2,15 @@ use axum::Router;
 use once_cell::sync::Lazy;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use tower_http::limit::RequestBodyLimitLayer;
 
 use crate::AppState;
 
+mod account;
 pub mod auth;
 pub mod common;
 mod course;
+mod design;
 mod health;
 mod note;
 mod plan;
@@ -31,15 +34,26 @@ impl Rest {
     }
 }
 
+/// Maximum request body of all regular routes. Rejected before it is read.
+/// The design routes are not part of this group: they have their own, route
+/// specific limits (256 KiB design, 2 MiB image, see `design`).
+pub use design::DesignLimits;
+
+const MAX_BODY_BYTES: usize = 1024 * 1024;
+
 pub fn get_routes(app_state: AppState) -> Router<AppState> {
-    Router::new()
+    let regular = Router::new()
         .merge(health::routes(app_state.clone()))
+        .merge(account::routes(app_state.clone()))
         .merge(project::routes(app_state.clone()))
         .merge(course::routes(app_state.clone()))
         .merge(team::routes(app_state.clone()))
         .merge(note::routes(app_state.clone()))
         .merge(sharing::routes(app_state.clone()))
         .merge(plan::routes(app_state.clone()))
+        .layer(RequestBodyLimitLayer::new(MAX_BODY_BYTES));
+
+    regular.merge(design::routes(app_state.clone()))
 }
 
 /// Shared by every list endpoint's response envelope.
