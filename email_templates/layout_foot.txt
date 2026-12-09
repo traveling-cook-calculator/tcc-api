@@ -1,0 +1,7 @@
+
+--
+{{footer_reason_prefix}} {{project_name}}{{footer_reason_suffix}}
+{{#if provider_line}}{{provider_label}}: {{provider_line}}
+{{/if}}{{footer_privacy_note}}
+{{imprint_label}}: {{imprint_url}}
+{{privacy_label}}: {{privacy_url}}

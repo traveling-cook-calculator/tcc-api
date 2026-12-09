@@ -1,316 +1,436 @@
-mod address;
-mod cook_and_run;
-mod course;
-mod db;
+mod api;
+mod application;
+mod config;
+pub mod domain;
 pub mod error;
-mod note;
-mod plan;
-mod point;
-mod rest;
-mod sharing;
-mod team;
+pub mod infrastructure;
+mod jobs;
+#[cfg(test)]
+mod log_safety_tests;
+mod rate_limit;
+mod telemetry;
 
-use std::time::Duration;
+use std::{
+    net::SocketAddr,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
-use axum::http::{HeaderName, HeaderValue};
-use opentelemetry::{global, KeyValue};
-use opentelemetry_otlp::WithExportConfig;
-use opentelemetry_sdk::{trace::SdkTracerProvider, Resource};
+use axum::{
+    body::Body,
+    http::{HeaderName, HeaderValue, Response},
+    middleware::from_fn,
+};
+use opentelemetry::KeyValue;
 use reqwest::{
-    header::{AUTHORIZATION, CONTENT_TYPE},
     Method, StatusCode,
+    header::{AUTHORIZATION, CONTENT_TYPE, ETAG, IF_MATCH, IF_NONE_MATCH, RETRY_AFTER},
 };
-use tower::ServiceBuilder;
-use tower_governor::{
-    governor::GovernorConfigBuilder, key_extractor::SmartIpKeyExtractor, GovernorLayer,
-};
+use tokio::sync::watch;
+use tower_governor::{GovernorError, GovernorLayer};
 use tower_http::{
-    classify::ServerErrorsFailureClass, cors::CorsLayer, limit::RequestBodyLimitLayer,
-    set_header::SetResponseHeaderLayer, timeout::TimeoutLayer, trace::TraceLayer,
+    catch_panic::CatchPanicLayer, cors::CorsLayer, set_header::SetResponseHeaderLayer,
+    timeout::TimeoutLayer,
 };
-use tracing::{debug, error, info, warn, Span};
-use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter, Registry};
+use tracing::{error, info, warn};
 
-use crate::{db::Database, rest::auth::AuthState};
-
-const DEFAULT_DATABASE_URL: &str = "postgresql://postgres:password123@localhost:5432/tcc_db";
-const DEFAULT_ADDR: &str = "0.0.0.0:3000";
-const DEFAULT_ALLOW_ORIGIN: &str = "http://localhost:8080";
-const DEFAULT_AUTH_DOMAIN: &str = "http://localhost:8081";
-const DEFAULT_AUTH_REALM: &str = "tcc-realm";
-const DEFAULT_AUTH_AUDIENCE: &str = "http://localhost:3000/api";
-
-/// Maximum accepted request body size (1 MiB). Larger payloads are rejected
-/// with 413 before the body is read, preventing memory-exhaustion attacks.
-const MAX_BODY_BYTES: usize = 1024 * 1024;
-
-/// Maximum time a single request may take end-to-end. Requests that exceed
-/// this are cancelled and return 408, preventing slow-client attacks.
-const REQUEST_TIMEOUT_SECS: u64 = 30;
-
-/// Sustained request rate per IP address (requests per second).
-/// The token bucket refills at this rate.
-const RATE_LIMIT_PER_SECOND: u64 = 5;
-
-/// Maximum burst size per IP. An idle client may accumulate up to this many
-/// tokens and then spend them all at once before being throttled.
-const RATE_LIMIT_BURST: u32 = 20;
+use crate::{
+    api::{
+        DesignLimits,
+        auth::{ACCESS_TOKEN_HEADER, AuthState, PERSON_TOKEN_HEADER},
+    },
+    config::Config,
+    infrastructure::{Database, db::PoolSettings},
+    telemetry::{Telemetry, metrics::metrics},
+};
 
 #[derive(Clone)]
 struct AppState {
     auth: AuthState,
     db: Database,
+    /// Rate limits (in the memory of this pod) and decode backpressure of the
+    /// design endpoints.
+    design_limits: DesignLimits,
+    /// Set when the shutdown begins: readiness turns to "down" so that the
+    /// load balancer stops sending new requests while running ones finish.
+    shutting_down: Arc<AtomicBool>,
+    /// Stricter per-address limit for the public routes of the team flow that cost something.
+    strict_limit: rate_limit::LimitConfig,
+}
+
+/// Responds to a request that was rejected by the rate limiter in the same
+/// JSON shape as every other error, and counts it.
+fn rate_limit_response(error: GovernorError) -> Response<Body> {
+    metrics()
+        .rate_limited
+        .add(1, &[KeyValue::new("scope", "ip")]);
+    match error {
+        GovernorError::TooManyRequests { wait_time, headers } => {
+            let mut response = Response::new(Body::from(r#"{"error":"Too many requests"}"#));
+            *response.status_mut() = StatusCode::TOO_MANY_REQUESTS;
+            if let Some(headers) = headers {
+                *response.headers_mut() = headers;
+            }
+            response
+                .headers_mut()
+                .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+            response
+                .headers_mut()
+                .insert(RETRY_AFTER, HeaderValue::from(wait_time.max(1)));
+            response
+        }
+        other => {
+            warn!(error = %other, "Rate limiter could not identify the client");
+            let mut response = Response::new(Body::from(r#"{"error":"Internal Server Error"}"#));
+            *response.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+            response
+                .headers_mut()
+                .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+            response
+        }
+    }
+}
+
+/// Builds the SMTP transport and the templates and starts the worker. Fails
+/// (and with it the start) if the templates are broken or the SMTP host is
+/// invalid: better than discovering it when the first mail is due.
+fn start_mail_worker(
+    mail: &config::MailConfig,
+    db: Database,
+    shutdown: watch::Receiver<bool>,
+) -> Result<(), String> {
+    use lettre::{
+        AsyncSmtpTransport, Tokio1Executor, transport::smtp::authentication::Credentials,
+    };
+
+    use crate::application::mail::{
+        context::MailSettings,
+        templates::{EmailLanguage, EmailTemplates},
+        worker::{self, EmailWorker, EmailWorkerConfig},
+    };
+
+    let templates = EmailTemplates::load_from_dir(std::path::Path::new(&mail.templates_dir))
+        .map_err(|e| format!("e-mail templates: {e}"))?;
+    let sender: lettre::message::Mailbox = mail
+        .sender
+        .parse()
+        .map_err(|e| format!("EMAIL_SENDER_ADDRESS: {e}"))?;
+
+    let builder = match mail.smtp_tls {
+        config::SmtpTls::StartTls => {
+            AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&mail.smtp_host)
+        }
+        config::SmtpTls::Tls => AsyncSmtpTransport::<Tokio1Executor>::relay(&mail.smtp_host),
+        config::SmtpTls::None => Ok(AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(
+            &mail.smtp_host,
+        )),
+    }
+    .map_err(|e| format!("SMTP_HOST: {e}"))?;
+    let mut builder = builder
+        .port(mail.smtp_port)
+        .timeout(Some(Duration::from_secs(20)));
+    if let (Some(user), Some(pass)) = (&mail.smtp_username, &mail.smtp_password) {
+        builder = builder.credentials(Credentials::new(user.clone(), pass.clone()));
+    }
+
+    worker::spawn(
+        EmailWorker {
+            db,
+            templates: Arc::new(templates),
+            transport: builder.build(),
+            sender,
+            settings: MailSettings {
+                team_deeplink_base_url: mail.team_deeplink_base_url.clone(),
+                provider_line: mail.provider_line.clone(),
+                admin_team_link_base_url: mail.admin_team_link_base_url.clone(),
+                default_language: if mail.english {
+                    EmailLanguage::En
+                } else {
+                    EmailLanguage::De
+                },
+            },
+            config: EmailWorkerConfig {
+                poll_interval: mail.poll_interval,
+                batch_size: mail.batch_size,
+                lease_seconds: mail.lease_seconds,
+                max_attempts: mail.max_attempts,
+            },
+        },
+        shutdown,
+    );
+    Ok(())
+}
+
+/// Resolves on SIGTERM (Kubernetes, `docker stop`) or Ctrl-C.
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sig) => {
+                sig.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
 }
 
 #[tokio::main]
 async fn main() {
-    // 1. OTLP Exporter konfigurieren (Zielt auf deinen OTel-Collector)
-    let exporter = opentelemetry_otlp::SpanExporter::builder()
-        .with_tonic()
-        .with_endpoint("http://localhost:4317") // Passe Host/Port an dein Docker Setup an
-        .build()
-        .expect("test");
-
-    // 1. Resource über den Builder erstellen
-    let resource = Resource::builder()
-        // Hier kannst du deinen Vektor mit Attributen übergeben
-        .with_attributes(vec![
-            KeyValue::new("service.name", "my-rust-service"),
-            KeyValue::new("environment", "development"), // Optional: Weitere nützliche Metadaten
-        ])
-        .build();
-
-    // 2. Tracer Provider mit der neuen Resource zusammenbauen
-    let tracer_provider = SdkTracerProvider::builder()
-        .with_batch_exporter(exporter)
-        .with_resource(resource)
-        .build();
-
-    // 3. Provider global registrieren
-    global::set_tracer_provider(tracer_provider.clone());
-
-    // 4. Einen Tracer für den Subscriber erstellen
-    let tracer = global::tracer("my-rust-service");
-
-    // 5. OpenTelemetry-Layer für tracing konfigurieren
-    let telemetry_layer = tracing_opentelemetry::layer().with_tracer(tracer);
-
-    // 6. Tracing Subscriber zusammenbauen (OTel + Konsolen-Output)
-    let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    Registry::default()
-        .with(env_filter)
-        .with(telemetry_layer)
-        .with(tracing_subscriber::fmt::layer()) // Für lokales Debugging in stdout
-        .init();
-    /*tracing_subscriber::fmt()
-    .with_max_level(tracing::Level::DEBUG)
-    .init();*/
-    info!("Loading environment variables...");
-
-    let database_url = std::env::var("DATABASE_URL").unwrap_or_else(|_| {
-        warn!(
-            operation = "Loading environment variable",
-            variable = "DATABASE_URL",
-            default = DEFAULT_DATABASE_URL,
-            "DATABASE_URL not set. Using built-in default. \
-             Set this variable before exposing the service to the internet."
-        );
-        DEFAULT_DATABASE_URL.to_string()
-    });
-
-    let auth_domain = std::env::var("AUTH_DOMAIN").unwrap_or_else(|_| {
-        warn!(
-            operation = "Loading environment variable",
-            variable = "AUTH_DOMAIN",
-            default = DEFAULT_AUTH_DOMAIN,
-            "AUTH_DOMAIN not set. Using built-in default. \
-             Set this variable before exposing the service to the internet."
-        );
-        DEFAULT_AUTH_DOMAIN.to_string()
-    });
-
-    let auth_realm = std::env::var("AUTH_REALM").unwrap_or_else(|_| {
-        warn!(
-            operation = "Loading environment variable",
-            variable = "AUTH_REALM",
-            default = DEFAULT_AUTH_REALM,
-            "AUTH_REALM not set. Using built-in default. \
-             Set this variable before exposing the service to the internet."
-        );
-        DEFAULT_AUTH_REALM.to_string()
-    });
-
-    let auth_audience = std::env::var("AUTH_AUDIENCE").unwrap_or_else(|_| {
-        warn!(
-            operation = "Loading environment variable",
-            variable = "AUTH_AUDIENCE",
-            default = DEFAULT_AUTH_AUDIENCE,
-            "AUTH_AUDIENCE not set. Using built-in default. \
-            Set this variable before exposing the service to the internet."
-        );
-        DEFAULT_AUTH_AUDIENCE.to_string()
-    });
-
-    let addr = std::env::var("ADDR").unwrap_or_else(|_| {
-        info!(
-            operation = "Loading environment variable",
-            variable = "ADDR",
-            default = DEFAULT_ADDR,
-            "ADDR not set. Using built-in default.",
-        );
-        DEFAULT_ADDR.to_string()
-    });
-
-    // Build the list of allowed CORS origins. Invalid values are logged and
-    // skipped rather than panicking.
-    let mut allow_origins: Vec<HeaderValue> = vec![DEFAULT_ALLOW_ORIGIN
-        .parse()
-        .expect("DEFAULT_ALLOW_ORIGIN is a compile-time constant and must be valid")];
-
-    if let Ok(extra_origin) = std::env::var("ALLOW_ORIGIN") {
-        match extra_origin.parse::<HeaderValue>() {
-            Ok(hv) => allow_origins.push(hv),
-            Err(e) => warn!(
-                operation = "Loading environment variable",
-                variable = "ALLOW_ORIGIN",
-                "ALLOW_ORIGIN '{}' is not a valid header value and will be ignored: {}",
-                extra_origin,
-                e
-            ),
+    // 1) Configuration. The logger does not exist yet, so a bad configuration
+    //    is reported on stderr and the process ends: better than running with
+    //    a dangerous default.
+    let config = match Config::from_env() {
+        Ok(config) => config,
+        Err(problems) => {
+            for problem in problems {
+                eprintln!("configuration error: {problem}");
+            }
+            std::process::exit(2);
         }
-    } else {
-        warn!(
-            operation = "Loading environment variable",
-            variable = "ALLOW_ORIGIN",
-            "ALLOW_ORIGIN not set. Defaulting to '{}'.",
-            DEFAULT_ALLOW_ORIGIN
-        );
-    }
-
-    let (rate_per_second, burst) = if std::env::var("DISABLE_RATE_LIMIT").is_ok() {
-        warn!(
-            operation = "Loading environment variable",
-            variable = "DISABLE_RATE_LIMIT",
-            "DISABLE_RATE_LIMIT is true. Rate limiting disable. This is not recommended for production deployments.",
-        );
-        (1_000u64, 10_000u32)
-    } else {
-        (RATE_LIMIT_PER_SECOND, RATE_LIMIT_BURST)
     };
 
-    info!("Starting server...");
+    // 2) Logs, traces and metrics.
+    let telemetry = Telemetry::init(&config);
+    info!(
+        environment = config.environment.as_str(),
+        version = env!("CARGO_PKG_VERSION"),
+        "Starting tcc-api"
+    );
+    for warning in &config.warnings {
+        warn!(operation = "Loading configuration", "{}", warning);
+    }
 
-    debug!("Initializing AuthState...");
-    let auth = match AuthState::new(&auth_domain, &auth_realm, &auth_audience).await {
+    // 3) Dependencies. Without them there is nothing to serve.
+    let auth = match AuthState::new(
+        &config.auth_domain,
+        &config.auth_realm,
+        &config.auth_audience,
+    )
+    .await
+    {
         Ok(a) => a,
         Err(e) => {
             error!(operation = "Initialize AuthState", "Failed: {}", e);
-            panic!("Cannot start without a valid AuthState");
+            telemetry.shutdown();
+            std::process::exit(1);
         }
     };
-    debug!("AuthState initialized.");
 
-    debug!("Initializing Database...");
-    let database = match Database::new(&database_url).await {
+    let database = match Database::connect(
+        &config.database_url,
+        PoolSettings {
+            max_connections: config.db_max_connections,
+            acquire_timeout: config.db_acquire_timeout,
+            statement_timeout: config.db_statement_timeout,
+        },
+    )
+    .await
+    {
         Ok(db) => db,
         Err(e) => {
             error!(operation = "Initialize Database", "Failed: {}", e);
-            panic!("Cannot start without a database connection");
+            telemetry.shutdown();
+            std::process::exit(1);
         }
     };
-    debug!("Database initialized.");
+    telemetry::metrics::register_pool_gauges(database.pool.clone());
 
-    let app_state = AppState { auth, db: database };
+    application::team::configure_invitation_limit(config.invitations_per_address_per_hour);
+    application::project::configure_project_limit(config.max_projects_per_user);
 
-    // --- Rate limiter -------------------------------------------------------
-    // Token-bucket per IP. Uses X-Forwarded-For / X-Real-IP when present so
-    // the limiter works correctly behind a reverse proxy (nginx, Caddy, etc.).
-    // Clients that exceed the limit receive HTTP 429 with a Retry-After header.
-    let governor_conf = GovernorConfigBuilder::default()
-        .per_second(rate_per_second)
-        .burst_size(burst)
-        .use_headers()
-        .key_extractor(SmartIpKeyExtractor)
-        .finish()
-        .expect("Rate limiter configuration is valid");
+    let strict_limit = rate_limit::limit_config(
+        config.rate_limit_sensitive_per_minute,
+        Duration::from_secs(60),
+        config.rate_limit_sensitive_burst,
+        config.trusted_proxy_hops,
+    );
 
-    // --- Security response headers ------------------------------------------
-    // These headers harden the browser's behaviour and are essentially free
-    // for a JSON API. Add HSTS at the reverse-proxy level once TLS is permanent.
-    let security_headers = ServiceBuilder::new()
-        .layer(SetResponseHeaderLayer::if_not_present(
-            HeaderName::from_static("x-content-type-options"),
-            HeaderValue::from_static("nosniff"),
-        ))
-        .layer(SetResponseHeaderLayer::if_not_present(
-            HeaderName::from_static("x-frame-options"),
-            HeaderValue::from_static("DENY"),
-        ))
-        .layer(SetResponseHeaderLayer::if_not_present(
-            HeaderName::from_static("referrer-policy"),
-            HeaderValue::from_static("strict-origin-when-cross-origin"),
-        ))
-        .layer(SetResponseHeaderLayer::if_not_present(
-            HeaderName::from_static("content-security-policy"),
-            // API-only service: no resources to load, so lock everything down.
-            HeaderValue::from_static("default-src 'none'"),
-        ))
-        .layer(SetResponseHeaderLayer::if_not_present(
-            HeaderName::from_static("cache-control"),
-            // API responses must not be cached by browsers or shared proxies.
-            HeaderValue::from_static("no-store"),
+    let app_state = AppState {
+        auth,
+        db: database,
+        design_limits: DesignLimits::from_env(),
+        shutting_down: Arc::new(AtomicBool::new(false)),
+        strict_limit: strict_limit.clone(),
+    };
+
+    // 4) Background jobs and key refresh.
+    let (stop_tx, stop_rx) = watch::channel(false);
+    app_state
+        .auth
+        .spawn_refresh(config.jwks_refresh, stop_rx.clone());
+    jobs::spawn_all(
+        &config,
+        app_state.db.clone(),
+        app_state.design_limits.clone(),
+        stop_rx,
+    );
+
+    // E-mail worker: sends what the request handlers queued in the outbox.
+    if let Some(mail) = &config.mail {
+        match start_mail_worker(mail, app_state.db.clone(), stop_tx.subscribe()) {
+            Ok(()) => {}
+            Err(e) => {
+                error!(operation = "Start e-mail worker", "Failed: {}", e);
+                telemetry.shutdown();
+                std::process::exit(1);
+            }
+        }
+    }
+
+    // 5) Rate limiter: token bucket per client IP (see `rate_limit.rs` for how
+    //    the client address is determined behind a proxy).
+    let governor_conf = rate_limit::limit_config(
+        config.rate_limit_per_second,
+        Duration::from_secs(1),
+        config.rate_limit_burst,
+        config.trusted_proxy_hops,
+    );
+    // Old buckets of clients that went away are dropped regularly (otherwise
+    // the map grows with every new address).
+    {
+        let limiter = governor_conf.limiter().clone();
+        let strict = strict_limit.limiter().clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(60));
+            loop {
+                ticker.tick().await;
+                limiter.retain_recent();
+                strict.retain_recent();
+            }
+        });
+    }
+
+    // 6) Security response headers. They are set on EVERY response, including
+    //    the ones of the layers below (429, 408, panics), because this layer
+    //    sits outside of them.
+    let mut security_headers = vec![
+        ("x-content-type-options", "nosniff"),
+        ("x-frame-options", "DENY"),
+        ("referrer-policy", "no-referrer"),
+        // API only: nothing to load, nothing to embed
+        (
+            "content-security-policy",
+            "default-src 'none'; frame-ancestors 'none'",
+        ),
+        ("cross-origin-resource-policy", "same-site"),
+        (
+            "permissions-policy",
+            "geolocation=(), camera=(), microphone=()",
+        ),
+        // API responses must not be cached by browsers or shared proxies.
+        ("cache-control", "no-store"),
+    ];
+    if config.hsts {
+        security_headers.push((
+            "strict-transport-security",
+            "max-age=63072000; includeSubDomains",
         ));
+    }
 
-    // --- Assemble the middleware stack ---------------------------------------
-    // Request flow (outermost → innermost):
-    //   TraceLayer → rate limiter → timeout → body-size limit → CORS
-    //   → security headers → application routes
+    // 7) Middleware stack, outermost first:
+    //    observe (request id, trace, metrics, access log)
+    //      → security headers
+    //      → CORS            (also answers preflights and decorates 429/408)
+    //      → rate limiter
+    //      → panic catcher   (a panic is a 500, not a dropped connection)
+    //      → concurrency cap (shed load before the pool is exhausted)
+    //      → timeout
+    //      → routes (each with its own body-size limit)
     let cors_layer = CorsLayer::new()
         .allow_methods([
             Method::GET,
+            Method::HEAD,
             Method::POST,
             Method::PATCH,
             Method::PUT,
             Method::DELETE,
         ])
-        .allow_origin(allow_origins)
-        .allow_headers([AUTHORIZATION, CONTENT_TYPE]);
+        .allow_origin(config.allow_origins.clone())
+        .allow_headers([
+            AUTHORIZATION,
+            CONTENT_TYPE,
+            IF_MATCH,
+            IF_NONE_MATCH,
+            HeaderName::from_static(ACCESS_TOKEN_HEADER),
+            HeaderName::from_static(PERSON_TOKEN_HEADER),
+            HeaderName::from_static("traceparent"),
+            HeaderName::from_static("tracestate"),
+            HeaderName::from_static("uber-trace-id"),
+            HeaderName::from_static(telemetry::http::REQUEST_ID_HEADER),
+        ])
+        // Cross-origin scripts may only read these response headers when they
+        // are exposed: the ETag is needed for If-Match, Retry-After for 429.
+        .expose_headers([
+            ETAG,
+            RETRY_AFTER,
+            HeaderName::from_static(telemetry::http::REQUEST_ID_HEADER),
+        ])
+        .max_age(Duration::from_secs(600));
 
-    let app = rest::get_routes(app_state.clone())
-        .layer(security_headers)
-        .layer(cors_layer)
-        //Reject bodies larger than MAX_BODY_BYTES before reading them.
-        .layer(RequestBodyLimitLayer::new(MAX_BODY_BYTES))
-        // Cancel requests that take longer than REQUEST_TIMEOUT_SECS.
+    let mut app = api::get_routes(app_state.clone())
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
-            Duration::from_secs(REQUEST_TIMEOUT_SECS),
+            config.request_timeout,
         ))
-        // Per-IP rate limiting — must sit outside TimeoutLayer so 429 responses
-        // are not themselves subject to the timeout.
-        .layer(GovernorLayer::new(governor_conf))
-        .layer(
-            TraceLayer::new_for_http()
-                // .make_span_with(trace::DefaultMakeSpan::new().level(Level::INFO))
-                //.on_response(trace::DefaultOnResponse::new().level(Level::INFO))
-                .on_failure(
-                    |error: ServerErrorsFailureClass, latency: Duration, _span: &Span| {
-                        tracing::error!(
-                            error = %error,
-                            latency_ms = latency.as_millis(),
-                            "response failed"
-                        );
-                    },
-                ),
-        )
-        .with_state(app_state);
+        .layer(tower::limit::GlobalConcurrencyLimitLayer::new(
+            config.max_concurrent_requests,
+        ))
+        .layer(CatchPanicLayer::new())
+        .layer(GovernorLayer::new(governor_conf).error_handler(rate_limit_response))
+        .layer(cors_layer);
+    for (name, value) in security_headers {
+        app = app.layer(SetResponseHeaderLayer::if_not_present(
+            HeaderName::from_static(name),
+            HeaderValue::from_static(value),
+        ));
+    }
+    let app = app
+        .layer(from_fn(telemetry::http::observe))
+        .with_state(app_state.clone());
 
-    let listener = tokio::net::TcpListener::bind(&addr)
+    // 8) Serve until SIGTERM, then drain.
+    let listener = tokio::net::TcpListener::bind(&config.addr)
         .await
         .unwrap_or_else(|e| {
-            error!("Failed to bind to '{}': {}", addr, e);
-            panic!("Cannot bind listener");
+            error!("Failed to bind to '{}': {}", config.addr, e);
+            std::process::exit(1);
         });
     info!("Listening on {}", listener.local_addr().unwrap());
-    axum::serve(listener, app).await.unwrap();
+
+    let shutting_down = app_state.shutting_down.clone();
+    let server = axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
+        shutdown_signal().await;
+        info!("Shutdown signal received, draining");
+        shutting_down.store(true, Ordering::Relaxed);
+        // Give the load balancer time to notice that readiness is down
+        // before the listener stops accepting.
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    });
+
+    if let Err(e) = server.await {
+        error!(error = %e, "Server error");
+    }
+
+    // 9) Stop jobs, close the pool, flush telemetry (the last requests).
+    let _ = stop_tx.send(true);
+    app_state.db.pool.close().await;
+    info!("Server stopped");
+    telemetry.shutdown();
 }

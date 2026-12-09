@@ -263,6 +263,23 @@ jobs:
         env:
           DISABLE_RATE_LIMIT: "true"
           DATABASE_URL: postgresql://${{ secrets.POSTGRES_USER }}:${{ secrets.POSTGRES_PASSWORD }}@localhost:5432/tcc_db
+          SMTP_HOST: localhost
+          SMTP_PORT: "1025"
+          SMTP_USERNAME: ""
+          SMTP_PASSWORD: ""
+          # Mailpit speaks plain SMTP; production refuses SMTP_TLS=none.
+          SMTP_TLS: "none"
+          EMAIL_SENDER_ADDRESS: "no-reply@cook-and-run.test"
+          EMAIL_TEMPLATES_DIR: ${{ github.workspace }}/email_templates
+          TEAM_DEEPLINK_BASE_URL: "http://localhost:5173"
+          ADMIN_TEAM_LINK_BASE_URL: "http://localhost:5173/admin"
+          # Klein halten, sonst müssen die Email-Tests unnötig lang pollen.
+          EMAIL_WORKER_POLL_INTERVAL_SECONDS: "1"
+          EMAIL_WORKER_BATCH_SIZE: "50"
+          EMAIL_WORKER_LEASE_SECONDS: "30"
+          EMAIL_WORKER_MAX_ATTEMPTS: "5"
+          AUTH_DOMAIN: "http://localhost:8081"
+          AUTH_AUDIENCE: "http://api.localhost"
         run: |
           set -euo pipefail
           chmod +x "artifacts/${BINARY_NAME}"
@@ -332,6 +349,8 @@ jobs:
           mkdir -p docker-context
           cp "artifacts/${BINARY_NAME}" "docker-context/${BINARY_NAME}"
           cp Dockerfile docker-context/Dockerfile
+          # the e-mail templates are read at runtime and part of the image
+          cp -r email_templates docker-context/email_templates
           chmod +x "docker-context/${BINARY_NAME}"
 
       - name: Log in to Container Registry

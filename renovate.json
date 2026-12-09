@@ -13,14 +13,33 @@
     "branchPrefix": "feature/renovate/",
     "commitMessagePrefix": "feature/deps: ",
     "platformAutomerge": true,
+    "minimumReleaseAge": "7 days",
     "packageRules": [
         {
+            "description": "Minor and patch updates are merged automatically once the CI is green and the release is at least a week old (a freshly published malicious release is usually pulled within days).",
             "matchUpdateTypes": [
                 "minor",
-                "patch",
-                "major"
+                "patch"
             ],
             "automerge": true
+        },
+        {
+            "description": "Major updates need a human: breaking changes and supply chain risk.",
+            "matchUpdateTypes": [
+                "major"
+            ],
+            "automerge": false
+        },
+        {
+            "description": "Security-relevant crates are never merged without a review.",
+            "matchPackageNames": [
+                "jsonwebtoken",
+                "rustls",
+                "tower_governor",
+                "reqwest",
+                "sqlx"
+            ],
+            "automerge": false
         }
     ]
 }

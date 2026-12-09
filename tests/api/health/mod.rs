@@ -197,3 +197,41 @@ fn test_health_checks_include_database_and_auth() {
         check_names
     );
 }
+
+#[test]
+fn test_responses_carry_security_headers_and_a_request_id() {
+    let (client, base_url) = get_client();
+    let res = client
+        .get(format!("{}/health/live", base_url))
+        .header("x-forwarded-for", "127.0.0.1")
+        .send()
+        .expect("Failed to send request");
+    let headers = res.headers();
+    assert_eq!(headers.get("x-content-type-options").unwrap(), "nosniff");
+    assert_eq!(headers.get("x-frame-options").unwrap(), "DENY");
+    assert!(headers.get("content-security-policy").is_some());
+    assert!(headers.get("x-request-id").is_some());
+}
+
+#[test]
+fn test_a_caller_supplied_request_id_is_returned_but_bad_ones_are_replaced() {
+    let (client, base_url) = get_client();
+    let res = client
+        .get(format!("{}/health/live", base_url))
+        .header("x-forwarded-for", "127.0.0.1")
+        .header("x-request-id", "my-trace-123")
+        .send()
+        .expect("Failed to send request");
+    assert_eq!(res.headers().get("x-request-id").unwrap(), "my-trace-123");
+
+    let res = client
+        .get(format!("{}/health/live", base_url))
+        .header("x-forwarded-for", "127.0.0.1")
+        .header("x-request-id", "has spaces and \"quotes\"")
+        .send()
+        .expect("Failed to send request");
+    assert_ne!(
+        res.headers().get("x-request-id").unwrap(),
+        "has spaces and \"quotes\""
+    );
+}

@@ -1,4 +1,4 @@
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use dotenvy::dotenv;
 use once_cell::sync::OnceCell;
 use serde::{Deserialize, Serialize};
@@ -62,7 +62,9 @@ pub fn get_user_1() -> (String, String) {
                 .unwrap_or_else(|_| DEFAULT_USER_1_USERNAME.to_string());
             let password = std::env::var("TEST_USER_PASSWORD")
                 .unwrap_or_else(|_| DEFAULT_USER_PASSWORD.to_string());
-            get_token(username, password)
+            let (token, sub) = get_token(username, password);
+            wipe_projects(&token);
+            (token, sub)
         })
         .clone()
 }
@@ -79,7 +81,9 @@ pub fn get_user_2() -> (String, String) {
                 .unwrap_or_else(|_| DEFAULT_USER_2_USERNAME.to_string());
             let password = std::env::var("TEST_USER_PASSWORD")
                 .unwrap_or_else(|_| DEFAULT_USER_PASSWORD.to_string());
-            get_token(username, password)
+            let (token, sub) = get_token(username, password);
+            wipe_projects(&token);
+            (token, sub)
         })
         .clone()
 }
@@ -104,6 +108,32 @@ pub fn get_user_no_permissions() -> (String, String) {
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
+
+/// Deletes all projects of the test user (`DELETE /me?confirm=true`) before the
+/// run uses the account.
+///
+/// The tests never clean up after themselves, and a user may own at most 255
+/// projects (`MAX_PROJECTS_PER_USER`). On a database that survives several runs
+/// the limit is reached and every `create_project` answers `400 Project limit
+/// of 255 reached for this user`. Because every test fetches its token through
+/// `get_user_*` first, the cleanup happens exactly once per user and before any
+/// test creates a project. Only the test accounts are touched.
+fn wipe_projects(token: &str) {
+    let url = "http://0.0.0.0:3000/me?confirm=true";
+    let result = reqwest::blocking::Client::new()
+        .delete(url)
+        .header("authorization", format!("Bearer {token}"))
+        .header("x-forwarded-for", "127.0.0.1")
+        .send();
+    match result {
+        Ok(response) if response.status().is_success() => {}
+        Ok(response) => eprintln!(
+            "warning: could not clean up the projects of the test user: {}",
+            response.status()
+        ),
+        Err(e) => eprintln!("warning: could not clean up the projects of the test user: {e}"),
+    }
+}
 
 /// Fetches a Keycloak access token via the Resource Owner Password Credentials
 /// (ROPC) flow and returns `(access_token, sub)`.

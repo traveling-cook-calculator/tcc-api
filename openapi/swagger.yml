@@ -1,1052 +1,1881 @@
-openapi: 3.0.0
+openapi: 3.0.3
 info:
-  version: 1.0.0
-  title: Traveling Cook Calculator API
+  title: TCC API
+  version: 1.2.0
   description: |
-    RESTful API for managing Cook and Run events - social cooking experiences where teams 
-    cook different courses at different locations and travel between them.
+    REST API of the TCC backend (Rust / axum / PostgreSQL / Keycloak).
 
     ## Authentication
-    All endpoints require a valid JWT Bearer token from Auth0, except for public team registration 
-    via sharing links.
+    All endpoints except `/health*` and the token-based team self-service endpoints expect a
+    **Keycloak JWT** in the header `Authorization: Bearer <token>`.
+    The token is verified locally against the JWKS keys loaded at startup
+    (RS256, issuer `{AUTH_DOMAIN}/realms/{AUTH_REALM}`, audience = `AUTH_AUDIENCE`).
+    In addition the role/permission `user` is required (client role, realm role or OAuth scope).
 
-    The JWT token should contain:
-    - `sub`: User ID (from Auth0)
-    - `aud`: Audience (matches AUTH0_AUDIENCE environment variable)
-    - `exp`: Token expiration time
-    - `iss`: Token issuer
+    Behavior of the auth middleware (the body is **empty**, not JSON):
+    * header missing, wrong scheme (not `Bearer `), invalid or expired token -> `401`
+    * valid token without the `user` role -> `403`
 
-    Include the token in the `Authorization` header:
-    ```
-    Authorization: Bearer {token}
-    ```
+    ### Routes with optional or alternative authentication
+    A few routes are not behind the middleware and accept either a JWT (admin) or a team
+    `x-access-token` (participant): `GET/PATCH /project/{project_id}/team/{team_id}`,
+    `POST .../resend-verification` and `GET .../team/{team_id}/plan`.
+    `POST /project/{project_id}/team/{team_id}` (team registration) is open to anonymous callers.
+    On these routes:
+    * A bearer token that is present but **invalid or expired always results in `401`**
+      (`{"error": ...}`); it is never ignored and never falls back to the access token or to anonymous access.
+    * A valid JWT takes precedence over `x-access-token`.
+    * A valid token **without the `user` role results in `403`** with a JSON body
+      (`{"error": "Forbidden: missing required permission 'user'"}`), mirroring the permission check of the
+      middleware routes. Ownership checks still apply afterwards.
+    * Neither JWT nor `x-access-token` (where one is required) -> `400` `Missing required header: x-access-token`.
 
-    ## Rate Limiting
-    - 5 requests per second per IP address
-    - 20 request burst capacity per IP
+    ## Ownership checks
+    Almost every resource belongs to a user (`sub` from the JWT). Accessing a foreign resource
+    deliberately returns **`404`** (not 403), because all queries are filtered with `user_id = <sub>`.
+    Where the client sends a `userId`, a value that differs from the JWT `sub` results in `401`.
 
-    ## Error Handling
-    All error responses follow this format:
-    ```json
-    {
-      "error": "ERROR_CODE",
-      "message": "Human-readable message",
-      "details": [
-        {
-          "field": "field_name",
-          "message": "Specific field error"
-        }
-      ],
-      "timestamp": "2024-05-15T10:30:00Z"
-    }
-    ```
+    ## Error format
+    Errors from the application logic: `{"error": "<message>"}` with a matching status.
+    For `5xx` the message is always `Internal Server Error` (details only in the log).
 
+    **Note:** Errors raised by the axum extractors for *path* and *query* parameters
+    (e.g. invalid UUID, missing required query field, unknown enum value) are not converted into
+    `AppError` and are returned as **`400` with a plain-text body**.
+    JSON body errors and validation errors are returned as `{"error": ...}`.
+
+    ## Global middleware (applies to every endpoint)
+    * Rate limit per IP: 5 requests/s, burst 20 -> `429` with `Retry-After`
+      (can be disabled with `DISABLE_RATE_LIMIT`)
+    * Request timeout 30 s -> `408`
+    * Maximum body size 1 MiB -> `413` (the design routes have their own limits: 256 KiB per design,
+      2 MiB per image; see the `Design` tag)
+    * CORS: allowed methods GET, POST, PATCH, PUT, DELETE; headers `Authorization`,
+      `Content-Type`, `If-Match`, `If-None-Match`, `x-access-token`; exposed response headers `ETag`, `Retry-After`
+    * Response headers: `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
+      `Referrer-Policy: strict-origin-when-cross-origin`,
+      `Content-Security-Policy: default-src 'none'`, `Cache-Control: no-store`
+
+    ## Limits
+    * At most **255 projects per user** (`POST /project/{project_id}` -> `400` beyond that).
+    * At most **255 teams per project**, canceled teams included (`POST .../team/{team_id}` -> `400`).
+      A smaller `max_teams` in the share configuration applies additionally to participants.
+    * At most **3 courses per project** (a Cook & Run has exactly three).
+    * At most **255 audit log entries per team**. Every update, cancellation and resend of the verification mail
+      writes an entry; once the log is full these operations are rejected with `409`
+      (`Audit log of team ... is full (255 entries); the team can no longer be modified`).
+    * **Designs:** at most 8 designs per project (`400` beyond, like the other limits), 60 elements and 60 image
+      entries per design, at most 12 uploaded images (2 MiB each, 10 MiB in total per project), design JSON at most
+      256 KiB (see the `Design` tag).
+    * These limits keep every pagination counter within the `u8` range.
+      Counts are saturated (never wrapped) and offsets are computed in 64 bit.
+
+    ### Race safety of the limits
+    The limits are enforced inside database transactions that first take a lock and only then count, so
+    concurrent requests cannot exceed them:
+    * projects per user: transaction-scoped advisory lock per user (there is no parent row to lock),
+    * teams and courses per project: the project row is locked with `FOR NO KEY UPDATE`,
+    * audit entries per team: the team row is already locked (`FOR UPDATE`) by every operation that writes an entry.
+
+    Concurrent creations for the same user/project are therefore serialized; requests that lose the race wait
+    for the lock and then see the committed state.
+
+    ## Create semantics (`409`)
+    `POST` on project, course, note and team is **not idempotent**: if a resource with the given id
+    already exists, the API answers `409 Conflict` and changes nothing. This also applies if the id
+    belongs to a resource of another project/user.
+
+    ## Known behaviors worth knowing (derived from the code)
+    * **Email delivery:** all emails (invitation, admin notification, route update) are only written
+      to the outbox table. The worker start in `main.rs` is commented out; without it nothing is sent.
+    * **JWKS keys** are loaded only at startup (no refresh on key rotation).
+    * `AUTH_AUDIENCE` (default `http://localhost:3000/api`) is used as Keycloak client id/audience;
+      the routes themselves have **no** `/api` prefix.
+
+    ## General conventions
+    * Successful write endpoints without a return value answer `200` with an **empty body**.
+    * Timestamps are ISO-8601 / RFC 3339 in UTC, times of day are `HH:MM` (00:00-23:59).
+    * IDs are UUIDs.
 servers:
-  - url: http://0.0.0.0:3000
-    description: Local development server
-  - url: https://api.traveling-cook.example.com
-    description: Production server (placeholder)
-
+  - url: http://localhost:3000
+    description: Local development (default `ADDR=0.0.0.0:3000`)
+tags:
+  - name: Person
+    description: The persons of a team (main contact and members with their own key and their own consent)
+  - name: Health
+    description: Liveness/readiness probes (no authentication)
+  - name: Project
+    description: Projects including the end point
+  - name: Course
+    description: Courses (route/event sections) of a project
+  - name: Team
+    description: Teams of a project (managed by the project owner)
+  - name: Team Self-Service
+    description: Team access via access token (no Keycloak login)
+  - name: Note
+    description: Notes attached to teams
+  - name: Sharing
+    description: Share configuration of a project
+  - name: Plan
+    description: Plan storage and route emails
+  - name: Design
+    description: Schedule designs ("Laufzettel") and their uploaded images, stored per project
+  - name: Audit Log
+    description: Change log of teams
+  - name: Privacy
+    description: Data subject rights of the organiser account (export, erasure)
 security:
   - bearerAuth: []
-
 paths:
-  /cook_and_run:
+  /health:
     get:
-      summary: List all cook and run projects for a user
-      description: Returns a paginated list of all cook and run projects created by the authenticated user.
-      operationId: listCookAndRunProjects
+      tags: [Health]
+      operationId: getHealth
+      summary: Overall service status
+      description: |
+        Runs the same checks as `/health/ready`:
+        1. **database**: `SELECT 1` against PostgreSQL.
+        2. **auth_server**: reloads the JWKS keys from Keycloak; fails if Keycloak is unreachable,
+           the response cannot be parsed or the key list is empty.
+
+        If at least one check is `DOWN`, the overall status is `DOWN` and the HTTP status is `503`.
+        The failure cause is not returned (log only).
+      security: []
+      responses:
+        '200':
+          description: All checks are `UP`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/HealthResponse' }
+        '503':
+          description: At least one check is `DOWN`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/HealthResponse' }
+  /health/live:
+    get:
+      tags: [Health]
+      operationId: getHealthLive
+      summary: Liveness probe
+      description: |
+        Only checks that the process answers requests. Touches no dependency (DB, Keycloak) and
+        always returns `200` with the check `liveness`.
+      security: []
+      responses:
+        '200':
+          description: Process is running.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/HealthResponse' }
+  /health/ready:
+    get:
+      tags: [Health]
+      operationId: getHealthReady
+      summary: Readiness probe
+      description: |
+        Checks the database (`database`) and Keycloak (`auth_server`), see `/health`.
+        Returns `503` as soon as one check is `DOWN`.
+      security: []
+      responses:
+        '200':
+          description: Service is ready.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/HealthResponse' }
+        '503':
+          description: Service is not ready.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/HealthResponse' }
+  /project:
+    get:
+      tags: [Project]
+      operationId: listProjects
+      summary: List own projects (paginated)
+      description: |
+        Returns the projects (metadata only) of the authenticated user.
+
+        **Flow:** validate the query (`page >= 1`, `limit` 1-128) -> compare `userId` with the JWT `sub`
+        -> cap `limit` at **100** (values 101-128 are valid but silently reduced to 100) -> read
+        `COUNT(*)` and the page in one transaction. The offset is computed in 64 bit.
+        Defaults: `page=1`, `limit=20`, `sort=created_desc`.
+
+        **Error scenarios**
+        * `userId` missing, invalid `sort` value or non-numeric `page`/`limit` -> `400` (plain text)
+        * `page=0` or `limit` outside 1-128 -> `400` (JSON, validation)
+        * `userId` != JWT `sub` -> `401`
+
+        A user owns at most 255 projects, so `pagination.total` is always exact.
       parameters:
         - name: userId
           in: query
           required: true
-          description: ID of the user (must match the JWT subject for authorization)
-          schema:
-            type: string
-            example: "auth0|user123"
+          description: Must equal the `sub` of the JWT.
+          schema: { type: string }
         - name: page
           in: query
-          required: false
-          description: Page number for pagination (1-based)
-          schema:
-            type: integer
-            minimum: 1
-            default: 1
+          schema: { type: integer, minimum: 1, maximum: 255, default: 1 }
         - name: limit
           in: query
-          required: false
-          description: Number of items per page
-          schema:
-            type: integer
-            minimum: 1
-            maximum: 100
-            default: 20
+          description: Valid range 1-128, effective maximum 100.
+          schema: { type: integer, minimum: 1, maximum: 128, default: 20 }
         - name: sort
           in: query
-          required: false
-          description: Sort field and direction
           schema:
             type: string
             enum: [created_asc, created_desc, name_asc, name_desc, edited_asc, edited_desc]
             default: created_desc
       responses:
         '200':
-          description: Successful list of cook and run projects
+          description: Page of projects. Empty list if the user has none.
           content:
             application/json:
-              schema:
-                type: object
-                properties:
-                  data:
-                    type: array
-                    items:
-                      $ref: '#/components/schemas/CookAndRunMeta'
-                  pagination:
-                    $ref: '#/components/schemas/PaginationInfo'
-                required:
-                  - data
-                  - pagination
-        '400':
-          $ref: '#/components/responses/BadRequestError'
-        '401':
-          $ref: '#/components/responses/UnauthorizedError'
-        '422':
-          $ref: '#/components/responses/ValidationError'
-        '429':
-          $ref: '#/components/responses/RateLimitError'
-        '500':
-          $ref: '#/components/responses/InternalServerError'
-      tags:
-        - Cook and Run
-
-  /cook_and_run/{cookAndRunId}:
+              schema: { $ref: '#/components/schemas/ProjectList' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /project/{project_id}:
+    parameters:
+      - $ref: '#/components/parameters/ProjectId'
     post:
-      summary: Create a new cook and run project
-      description: Creates a new cook and run project with the specified ID.
-      operationId: createCookAndRunProject
-      parameters:
-        - $ref: '#/components/parameters/CookAndRunId'
-      requestBody:
-        $ref: '#/components/requestBodies/CreateCookAndRunRequest'
-      responses:
-        '201':
-          description: Cook and Run project created successfully
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/CookAndRun'
-        '400':
-          $ref: '#/components/responses/BadRequestError'
-        '401':
-          $ref: '#/components/responses/UnauthorizedError'
-        '409':
-          description: Cook and Run project with this ID already exists
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorResponse'
-        '422':
-          $ref: '#/components/responses/ValidationError'
-        '500':
-          $ref: '#/components/responses/InternalServerError'
-      tags:
-        - Cook and Run
-
-    get:
-      summary: Get cook and run project details
-      description: Returns complete details of a cook and run project including all teams, courses, and configuration.
-      operationId: getCookAndRunProject
-      parameters:
-        - $ref: '#/components/parameters/CookAndRunId'
-      responses:
-        '200':
-          description: Cook and Run project details
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/CookAndRun'
-        '401':
-          $ref: '#/components/responses/UnauthorizedError'
-        '404':
-          $ref: '#/components/responses/NotFoundError'
-        '500':
-          $ref: '#/components/responses/InternalServerError'
-      tags:
-        - Cook and Run
-
-    delete:
-      summary: Delete cook and run project
+      tags: [Project]
+      operationId: createProject
+      summary: Create a project
       description: |
-        Permanently deletes a cook and run project and all associated data.
-        This action cannot be undone and requires DELETE permission.
-      operationId: deleteCookAndRunProject
-      parameters:
-        - $ref: '#/components/parameters/CookAndRunId'
-      responses:
-        '204':
-          description: Cook and Run project deleted successfully
-        '401':
-          $ref: '#/components/responses/UnauthorizedError'
-        '404':
-          $ref: '#/components/responses/NotFoundError'
-        '500':
-          $ref: '#/components/responses/InternalServerError'
-      tags:
-        - Cook and Run
+        Creates a project with the **client-chosen** id.
 
-  /cook_and_run/{cookAndRunId}/metadata:
-    get:
-      summary: Get cook and run project metadata
-      description: Returns only the metadata of a cook and run project (name, dates, etc.)
-      operationId: getCookAndRunMetadata
-      parameters:
-        - $ref: '#/components/parameters/CookAndRunId'
-      responses:
-        '200':
-          description: Cook and Run metadata
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/CookAndRunMeta'
-        '401':
-          $ref: '#/components/responses/UnauthorizedError'
-        '404':
-          $ref: '#/components/responses/NotFoundError'
-        '500':
-          $ref: '#/components/responses/InternalServerError'
-      tags:
-        - Cook and Run
+        **Flow:** validate JSON -> compare `userId` in the body with the JWT `sub` -> in one transaction:
+        count the user's projects, then `INSERT`. `created` and `edited` = now, `occur` = now + 7 days.
 
-    patch:
-      summary: Update cook and run project metadata
-      description: Updates the name and occurrence date of a cook and run project.
-      operationId: updateCookAndRunMetadata
-      parameters:
-        - $ref: '#/components/parameters/CookAndRunId'
+        **Error scenarios**
+        * invalid JSON, missing field, `name` empty or longer than 200 characters, invalid email,
+          invalid UUID in the path -> `400`
+        * the user already owns **255 projects** -> `400` (`Project limit of 255 reached for this user`)
+        * `userId` != JWT `sub` -> `401`
+        * a project with this id already exists (any user) -> `409` (`Project with id ... already exists`);
+          the existing project is left unchanged
+
+        Note: the limit check runs before the insert, so at the limit even a duplicate id yields `400`.
+
+        **Race safety:** concurrent creations by the same user are serialized with a transaction-scoped advisory lock
+        that is taken before counting, so the limit of 255 cannot be exceeded by parallel requests.
       requestBody:
-        $ref: '#/components/requestBodies/UpdateMetaRequest'
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ProjectCreate' }
       responses:
-        '200':
-          description: Metadata updated successfully
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/CookAndRunMeta'
-        '400':
-          $ref: '#/components/responses/BadRequestError'
-        '401':
-          $ref: '#/components/responses/UnauthorizedError'
-        '404':
-          $ref: '#/components/responses/NotFoundError'
-        '422':
-          $ref: '#/components/responses/ValidationError'
-        '500':
-          $ref: '#/components/responses/InternalServerError'
-      tags:
-        - Cook and Run
-
-  /cook_and_run/{cookAndRunId}/start_point:
-    get:
-      summary: Get the start point location
-      description: Returns the starting location for the cook and run event.
-      operationId: getStartPoint
-      parameters:
-        - $ref: '#/components/parameters/CookAndRunId'
-      responses:
-        '200':
-          description: Start point location
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Point'
-        '401':
-          $ref: '#/components/responses/UnauthorizedError'
-        '404':
-          description: Start point not found
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorResponse'
-        '500':
-          $ref: '#/components/responses/InternalServerError'
-      tags:
-        - Locations
-
-    patch:
-      summary: Set or update the start point location
-      description: Creates or updates the starting location for the cook and run event.
-      operationId: updateStartPoint
-      parameters:
-        - $ref: '#/components/parameters/CookAndRunId'
-      requestBody:
-        $ref: '#/components/requestBodies/UpdatePointRequest'
-      responses:
-        '200':
-          description: Start point updated successfully
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Point'
-        '400':
-          $ref: '#/components/responses/BadRequestError'
-        '401':
-          $ref: '#/components/responses/UnauthorizedError'
-        '404':
-          $ref: '#/components/responses/NotFoundError'
-        '422':
-          $ref: '#/components/responses/ValidationError'
-        '500':
-          $ref: '#/components/responses/InternalServerError'
-      tags:
-        - Locations
-
+        '200': { description: 'Project created. Empty body.' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '500': { $ref: '#/components/responses/InternalError' }
     delete:
-      summary: Remove the start point location
-      description: Deletes the start point from the cook and run event.
-      operationId: deleteStartPoint
-      parameters:
-        - $ref: '#/components/parameters/CookAndRunId'
-      responses:
-        '204':
-          description: Start point deleted successfully
-        '401':
-          $ref: '#/components/responses/UnauthorizedError'
-        '404':
-          $ref: '#/components/responses/NotFoundError'
-        '500':
-          $ref: '#/components/responses/InternalServerError'
-      tags:
-        - Locations
+      tags: [Project]
+      operationId: deleteProject
+      summary: Delete a project
+      description: |
+        Deletes the project with everything that belongs to it, in one transaction: teams (with their notes),
+        courses, share configuration, plan, **designs and uploaded design images**, the end point, the
+        addresses of points and teams, and the participant data without a foreign key (audit entries and queued or
+        sent emails of the project's teams, which contain recipient addresses).
 
-  /cook_and_run/{cookAndRunId}/end_point:
+        **Error scenarios**
+        * project does not exist or belongs to another user -> `404`
+      responses:
+        '200': { description: 'Project deleted. Empty body.' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /project/{project_id}/metadata:
+    parameters:
+      - $ref: '#/components/parameters/ProjectId'
     get:
-      summary: Get the end point location
-      description: Returns the ending location for the cook and run event.
+      tags: [Project]
+      operationId: getProjectMetadata
+      summary: Read project metadata
+      description: Reads `id, user_id, name, created, edited, occur, admin_notification_email` of an own project.
+      responses:
+        '200':
+          description: Project metadata.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProjectMeta' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
+    patch:
+      tags: [Project]
+      operationId: updateProjectMetadata
+      summary: Update project metadata
+      description: |
+        Sets `name`, `occur` and `admin_notification_email` and updates `edited` to now.
+        Although it is a PATCH, **all three fields are required** (full overwrite).
+        `created` and the owner stay unchanged. The plan is **not** marked stale here.
+
+        **Error scenarios**
+        * validation errors (empty/too long name, invalid email, `occur` not a date) -> `400`
+        * project not found or foreign (`rows_affected = 0`) -> `404`
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ProjectMetaUpdate' }
+      responses:
+        '200': { description: 'Metadata updated. Empty body.' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /project/{project_id}/end_point:
+    parameters:
+      - $ref: '#/components/parameters/ProjectId'
+    get:
+      tags: [Project]
       operationId: getEndPoint
-      parameters:
-        - $ref: '#/components/parameters/CookAndRunId'
+      summary: Read the end point
+      description: |
+        Returns the end point of the project. `404` if the project does not exist/is foreign or has no
+        end point (`Ending point for project ... not found`).
       responses:
         '200':
-          description: End point location
+          description: End point.
           content:
             application/json:
-              schema:
-                $ref: '#/components/schemas/Point'
-        '401':
-          $ref: '#/components/responses/UnauthorizedError'
-        '404':
-          description: End point not found
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorResponse'
-        '500':
-          $ref: '#/components/responses/InternalServerError'
-      tags:
-        - Locations
-
+              schema: { $ref: '#/components/schemas/Point' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
     patch:
-      summary: Set or update the end point location
-      description: Creates or updates the ending location for the cook and run event.
-      operationId: updateEndPoint
-      parameters:
-        - $ref: '#/components/parameters/CookAndRunId'
+      tags: [Project]
+      operationId: setEndPoint
+      summary: Set or replace the end point
+      description: |
+        Sets the end point of the project (a Cook & Run has no start point): the new point is created, the old
+        point and its address are deleted, the plan is marked stale (all transactional).
       requestBody:
-        $ref: '#/components/requestBodies/UpdatePointRequest'
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Point' }
       responses:
-        '200':
-          description: End point updated successfully
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Point'
-        '400':
-          $ref: '#/components/responses/BadRequestError'
-        '401':
-          $ref: '#/components/responses/UnauthorizedError'
-        '404':
-          $ref: '#/components/responses/NotFoundError'
-        '422':
-          $ref: '#/components/responses/ValidationError'
-        '500':
-          $ref: '#/components/responses/InternalServerError'
-      tags:
-        - Locations
-
+        '200': { description: 'End point set. Empty body.' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
     delete:
-      summary: Remove the end point location
-      description: Deletes the end point from the cook and run event.
+      tags: [Project]
       operationId: deleteEndPoint
-      parameters:
-        - $ref: '#/components/parameters/CookAndRunId'
+      summary: Remove the end point
+      description: |
+        Removes the end point. `404` if the project or the end point does
+        not exist. Not idempotent.
       responses:
-        '204':
-          description: End point deleted successfully
-        '401':
-          $ref: '#/components/responses/UnauthorizedError'
-        '404':
-          $ref: '#/components/responses/NotFoundError'
-        '500':
-          $ref: '#/components/responses/InternalServerError'
-      tags:
-        - Locations
-
-  /cook_and_run/{cookAndRunId}/courses:
+        '200': { description: 'End point removed. Empty body.' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /project/{project_id}/courses:
+    parameters:
+      - $ref: '#/components/parameters/ProjectId'
     get:
-      summary: List all courses
-      description: Returns all courses for a cook and run project with optional sorting.
+      tags: [Course]
       operationId: listCourses
-      parameters:
-        - $ref: '#/components/parameters/CookAndRunId'
-        - name: sort
-          in: query
-          required: false
-          description: Sort courses by time
-          schema:
-            type: string
-            enum: [time_asc, time_desc]
-            default: time_asc
+      summary: List the courses of a project
+      description: |
+        Returns all courses of the project, sorted **ascending by `time`** (text comparison of `HH:MM`).
+        No pagination.
+
+        **Flow (one transaction):** the project is loaded first with the owner filter, then the courses are read.
+
+        **Error scenarios:** project unknown or owned by another user -> `404`
+        (`Project with id ... not found`). A project without courses returns `200` with `{"data": []}`.
       responses:
         '200':
-          description: List of courses
+          description: List of courses (possibly empty).
           content:
             application/json:
-              schema:
-                type: object
-                properties:
-                  data:
-                    type: array
-                    items:
-                      $ref: '#/components/schemas/Course'
-                  pagination:
-                    $ref: '#/components/schemas/PaginationInfo'
-                required:
-                  - data
-                  - pagination
-        '401':
-          $ref: '#/components/responses/UnauthorizedError'
-        '404':
-          $ref: '#/components/responses/NotFoundError'
-        '500':
-          $ref: '#/components/responses/InternalServerError'
-      tags:
-        - Courses
-
-  /cook_and_run/{cookAndRunId}/course/{courseId}:
+              schema: { $ref: '#/components/schemas/CourseList' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /project/{project_id}/course/{course_id}:
+    parameters:
+      - $ref: '#/components/parameters/ProjectId'
+      - name: course_id
+        in: path
+        required: true
+        description: Client-chosen id of the course.
+        schema: { type: string, format: uuid }
     post:
-      summary: Create a new course
-      description: Creates a new course for the cook and run event.
+      tags: [Course]
       operationId: createCourse
-      parameters:
-        - $ref: '#/components/parameters/CookAndRunId'
-        - $ref: '#/components/parameters/CourseId'
+      summary: Create a course
+      description: |
+        Creates a course with a **client-chosen id**.
+
+        **Flow (one transaction):**
+        1. Load and **lock** the project with `project_id` and owner = JWT `sub` (`FOR NO KEY UPDATE`) -> otherwise `404`.
+           The lock is held until the end of the transaction, so concurrent creations for the same project are
+           serialized and the limit cannot be exceeded by a race.
+        2. Count the existing courses of the project. If it is **greater than 8** (i.e. 9 already exist) the
+           request is rejected -> `400` (`Course limit reached for project ...`). **At most 3 courses per project.**
+        3. `INSERT`. If the `course_id` already exists (also if it belongs to a *different* project)
+           -> `409` (`Course with id ... already exists`); nothing is changed.
+
+        The plan is not marked stale here.
+
+        **Error scenarios:** name empty/over 200 characters, `time` not `HH:MM`, invalid JSON -> `400`;
+        limit reached -> `400`; project not found/foreign -> `404`; id exists -> `409`.
       requestBody:
-        $ref: '#/components/requestBodies/CreateCourseRequest'
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CourseInput' }
       responses:
-        '201':
-          description: Course created successfully
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Course'
-        '400':
-          $ref: '#/components/responses/BadRequestError'
-        '401':
-          $ref: '#/components/responses/UnauthorizedError'
-        '404':
-          $ref: '#/components/responses/NotFoundError'
-        '409':
-          description: Course with this ID already exists
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorResponse'
-        '422':
-          $ref: '#/components/responses/ValidationError'
-        '500':
-          $ref: '#/components/responses/InternalServerError'
-      tags:
-        - Courses
-
-    get:
-      summary: Get course details
-      description: Returns detailed information about a specific course.
-      operationId: getCourse
-      parameters:
-        - $ref: '#/components/parameters/CookAndRunId'
-        - $ref: '#/components/parameters/CourseId'
-      responses:
-        '200':
-          description: Course details
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Course'
-        '401':
-          $ref: '#/components/responses/UnauthorizedError'
-        '404':
-          $ref: '#/components/responses/NotFoundError'
-        '500':
-          $ref: '#/components/responses/InternalServerError'
-      tags:
-        - Courses
-
+        '200': { description: 'Course created. Empty body.' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '500': { $ref: '#/components/responses/InternalError' }
     patch:
-      summary: Update course information
-      description: Updates the name, time, or configuration of a course.
+      tags: [Course]
       operationId: updateCourse
-      parameters:
-        - $ref: '#/components/parameters/CookAndRunId'
-        - $ref: '#/components/parameters/CourseId'
+      summary: Update a course
+      description: |
+        Overwrites `name` and `time` (both required). The `UPDATE` only applies if the course belongs to the
+        given project **and** the project belongs to the user.
+
+        **Error scenarios:** validation errors -> `400`; course does not exist, belongs to another project or
+        the project is foreign -> `404` (`Course with id ... not found`).
+        The plan is not marked stale.
       requestBody:
-        $ref: '#/components/requestBodies/UpdateCourseRequest'
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CourseInput' }
       responses:
-        '200':
-          description: Course updated successfully
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Course'
-        '400':
-          $ref: '#/components/responses/BadRequestError'
-        '401':
-          $ref: '#/components/responses/UnauthorizedError'
-        '404':
-          $ref: '#/components/responses/NotFoundError'
-        '422':
-          $ref: '#/components/responses/ValidationError'
-        '500':
-          $ref: '#/components/responses/InternalServerError'
-      tags:
-        - Courses
-
+        '200': { description: 'Course updated. Empty body.' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
     delete:
-      summary: Delete a course
-      description: Permanently deletes a course from the cook and run event.
+      tags: [Course]
       operationId: deleteCourse
-      parameters:
-        - $ref: '#/components/parameters/CookAndRunId'
-        - $ref: '#/components/parameters/CourseId'
+      summary: Delete a course
+      description: |
+        Deletes the course if it belongs to the project and the project belongs to the user.
+        Not idempotent: a second call returns `404`.
+        The plan is not marked stale. How deletion affects existing plan assignments (hosting per course)
+        depends on the database schema (foreign keys/cascade, not part of the analyzed upload);
+        if a foreign key blocks the delete the result is `500`.
       responses:
-        '204':
-          description: Course deleted successfully
-        '401':
-          $ref: '#/components/responses/UnauthorizedError'
-        '404':
-          $ref: '#/components/responses/NotFoundError'
-        '500':
-          $ref: '#/components/responses/InternalServerError'
-      tags:
-        - Courses
-
-  /cook_and_run/{cookAndRunId}/teams:
+        '200': { description: 'Course deleted. Empty body.' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /project/{project_id}/teams:
+    parameters:
+      - $ref: '#/components/parameters/ProjectId'
     get:
-      summary: List all teams
-      description: Returns all teams registered for a cook and run event with pagination.
+      tags: [Team]
       operationId: listTeams
+      summary: List the teams of a project (paginated)
+      description: |
+        Returns a page of the teams of an own project in **short form** (`TeamMeta`): contact data is only
+        hinted at as booleans; address and access token are not included.
+        Defaults: `page=1`, `limit=20` (effective max. 100), `sort=created_asc`.
+        Canceled teams are included. The offset is computed in 64 bit.
+
+        **Flow (one transaction):** the project is loaded first with the owner filter, then the total count and
+        the page are read. A project holds at most 255 teams, so `pagination.total` is always exact.
+
+        **Error scenarios:** project unknown or owned by another user -> `404` (the response contains no
+        `data` and no `pagination`); `page=0` or `limit` outside 1-128 -> `400` (JSON);
+        invalid `sort` value / non-numeric value -> `400` (plain text).
       parameters:
-        - $ref: '#/components/parameters/CookAndRunId'
         - name: page
           in: query
-          required: false
-          schema:
-            type: integer
-            minimum: 1
-            default: 1
+          schema: { type: integer, minimum: 1, maximum: 255, default: 1 }
         - name: limit
           in: query
-          required: false
-          schema:
-            type: integer
-            minimum: 1
-            maximum: 100
-            default: 20
+          description: Valid range 1-128, effective maximum 100.
+          schema: { type: integer, minimum: 1, maximum: 128, default: 20 }
         - name: sort
           in: query
-          required: false
           schema:
             type: string
             enum: [name_asc, name_desc, created_asc, created_desc]
             default: created_asc
       responses:
         '200':
-          description: List of teams
+          description: Page of teams (possibly empty).
           content:
             application/json:
-              schema:
-                type: object
-                properties:
-                  data:
-                    type: array
-                    items:
-                      $ref: '#/components/schemas/Team'
-                  pagination:
-                    $ref: '#/components/schemas/PaginationInfo'
-                required:
-                  - data
-                  - pagination
-        '401':
-          $ref: '#/components/responses/UnauthorizedError'
-        '404':
-          $ref: '#/components/responses/NotFoundError'
-        '500':
-          $ref: '#/components/responses/InternalServerError'
-      tags:
-        - Teams
-
-  /cook_and_run/{cookAndRunId}/team/{teamId}:
+              schema: { $ref: '#/components/schemas/TeamList' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /project/{project_id}/team/{team_id}:
+    parameters:
+      - $ref: '#/components/parameters/ProjectId'
+      - $ref: '#/components/parameters/TeamId'
     post:
-      summary: Create or register a team
-      description: |
-        Creates a new team for the cook and run event. Can be called without authentication
-        if public team registration is enabled via sharing configuration. If authenticated, 
-        the user_id is verified against the JWT subject.
+      tags: [Team]
       operationId: createTeam
-      parameters:
-        - $ref: '#/components/parameters/CookAndRunId'
-        - $ref: '#/components/parameters/TeamId'
-      requestBody:
-        $ref: '#/components/requestBodies/CreateTeamRequest'
-      responses:
-        '201':
-          description: Team created successfully
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Team'
-        '400':
-          $ref: '#/components/responses/BadRequestError'
-        '401':
-          description: Unauthorized - user must be logged in for this project
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorResponse'
-        '404':
-          $ref: '#/components/responses/NotFoundError'
-        '409':
-          description: Team with this ID already exists or max teams exceeded
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorResponse'
-        '422':
-          $ref: '#/components/responses/ValidationError'
-        '500':
-          $ref: '#/components/responses/InternalServerError'
-      tags:
-        - Teams
+      summary: Create a team (admin or public self-registration)
+      description: |
+        Creates a team with the **client-chosen** `team_id` **and** a client-chosen `access_token`
+        (UUID in the body). Authentication is **optional**:
 
+        | Caller | Detection | Behavior |
+        |---|---|---|
+        | **Project owner** | valid JWT whose `sub` owns the project | no share checks, status `active`, no emails, audit actor `admin` |
+        | **Participant** (anonymous or other user's JWT) | otherwise | share configuration required and enforced, audit actor `participant` |
+
+        **Auth details:** a bearer token that is present but **invalid or expired results in `401`**.
+        If `userId` is sent in the body it must equal the `sub` of a **valid** JWT, otherwise `401`
+        (also if no JWT was sent at all). Without `userId` the call may be anonymous.
+        If a bearer token is sent it must also carry the `user` permission, otherwise `403`.
+
+        **Flow (one transaction):**
+        1. Lock the project row (`FOR NO KEY UPDATE`; `404` if the project does not exist), then count the teams of the
+           project (canceled included). The lock serializes concurrent registrations for the same project, so neither
+           `max_teams` nor the limit of 255 can be exceeded by a race.
+        2. Participants only: load the share configuration -> without one `404`
+           (`Sharing configuration with id ... not found`), i.e. self-registration requires a share configuration;
+           `registration_deadline` passed -> `400` (`Registration deadline for project ... exceeded: ...`);
+           required fields (`required_fields`) missing or empty -> `400` (`Missing required field: <field> ...`);
+           `max_teams` set and reached -> `400` (`Maximum number of teams exceeded: ...`);
+           load the project (`404` if missing).
+        3. Everyone: the project already holds **255 teams** -> `400` (`Maximum number of teams exceeded: 255 ...`).
+        4. A team with this `team_id` already exists (checked across all projects) -> `409`
+           (`Team with id ... already exists`). Nothing has been written yet.
+        5. Participants only: status = `review` if `default_needs_check`, otherwise `active`; write to the email
+           outbox an admin notification (only if `notify_admin_on_create` **and** the project has an
+           `admin_notification_email`, otherwise only a log warning) and, if the team gave a `mail`, an
+           **invitation mail** containing the access token. (Delivery is done by the email worker; its start is
+           commented out in `main.rs`, so entries stay unsent in the outbox.)
+        6. Save address + team, audit entry `created`, mark the project's plan stale.
+
+        **Error scenarios:** validation (name 1-200, address/coordinates, email format, phone max. 50,
+        members 1-10,000, diets max. 500, `access_token` not a UUID) -> `400`; invalid JWT or `userId`
+        mismatch -> `401`; see the flow for the other `400`/`404`/`409` cases.
+      security:
+        - {}
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/TeamCreate' }
+      responses:
+        '200': { description: 'Team created. Empty body.' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '500': { $ref: '#/components/responses/InternalError' }
     get:
-      summary: Get team details
-      description: Returns complete information about a specific team.
+      tags: [Team]
       operationId: getTeam
+      summary: Read team details (admin or participant)
+      description: |
+        Returns all data of the team **including `access_token`**.
+
+        **Authentication (one of the two):**
+        * `Authorization: Bearer <JWT>` -> admin; the team must belong to a project of the JWT `sub`.
+        * `x-access-token: <token>` -> participant; token, `team_id` and `project_id` must match.
+
+        A **valid JWT takes precedence**. A bearer token that is present but invalid or expired results in `401`
+        (there is no fallback to the token header). A valid token without the `user` permission results in `403`.
+
+        **Error scenarios:** neither bearer token nor `x-access-token` -> `400`
+        (`Missing required header: x-access-token`); invalid bearer token -> `401`;
+        admin path: team not found/foreign -> `404` (`Team with id ... not found`);
+        token path: wrong combination -> `404` (`No team found for the given access token`).
+      security:
+        - bearerAuth: []
+        - teamAccessToken: []
       parameters:
-        - $ref: '#/components/parameters/CookAndRunId'
-        - $ref: '#/components/parameters/TeamId'
+        - $ref: '#/components/parameters/AccessTokenHeader'
       responses:
         '200':
-          description: Team details
+          description: Team details.
           content:
             application/json:
-              schema:
-                $ref: '#/components/schemas/Team'
-        '401':
-          $ref: '#/components/responses/UnauthorizedError'
-        '404':
-          $ref: '#/components/responses/NotFoundError'
-        '500':
-          $ref: '#/components/responses/InternalServerError'
-      tags:
-        - Teams
-
+              schema: { $ref: '#/components/schemas/Team' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
     patch:
-      summary: Update team information
-      description: Updates team details including name, address, contact info, and dietary requirements.
+      tags: [Team]
       operationId: updateTeam
+      summary: Update a team (admin or participant)
+      description: |
+        Overwrites `name`, `address`, `mail`, `phone`, `members`, `diets` (no partial update: optional fields
+        that are not sent are set to `null`). Authentication as for `GET` (valid JWT first, otherwise
+        `x-access-token`, otherwise `400`; an invalid bearer token -> `401`; a valid token without the `user` permission -> `403`).
+
+        ### Admin (JWT)
+        * The team must belong to a project of the user -> otherwise `404`.
+        * Canceled team -> `409` (`Team is canceled and can no longer be edited`).
+        * The audit log of the team already holds 255 entries -> `409` (`Audit log of team ... is full (255 entries); the team can no longer be modified`).
+        * **The submitted `status` is taken over** (`active` or `review`). If `status` is omitted the current
+          status is kept. `canceled` is not accepted (`400`): teams are canceled via the cancel endpoint only.
+          Sending `active` for a team in `review` therefore approves it.
+        * No share checks (deadlines, required fields and verification do not apply).
+
+        ### Participant (`x-access-token`)
+        The `status` field is **ignored**. Steps:
+        1. Lock the team by token/project/team id -> `404` (`No team found for the given access token`).
+        2. Canceled -> `409`. Audit log full (255 entries) -> `409`.
+        3. Load the share configuration -> `404` if none exists.
+        4. (An unconfirmed email address does **not** block the update: a wrong address must be correctable.
+           `require_email_verification` only means that the organiser may not admit the team without it.
+           Changing the address resets the confirmation and sends a new invitation with a new secret.)
+        5. `edit_deadline` passed -> `400`. The message is `Registration deadline for project ... exceeded: <time>`
+           (the code uses the same error for both deadlines).
+        6. Required fields (`required_fields`) missing -> `400`.
+        7. If at least one field from `review_trigger_fields` changed, the status becomes `review` (otherwise it
+           stays unchanged) and - with `notify_admin_on_review` and an admin email - an admin notification is
+           written to the outbox.
+
+        ### Both
+        * If the address (text or coordinates) changes it is updated and the plan is marked stale.
+          Other changes do **not** mark the plan stale.
+        * An audit entry `updated` with the changed fields is written (admin: with `actor_label` = JWT `sub`;
+          participant: without label).
+        * A changed email address does **not** reset `email_verified_at`.
+
+        **Error scenarios:** validation (also an unknown `status` value) -> `400`; no auth -> `400`; invalid JWT -> `401`; missing `user` permission -> `403`.
+      security:
+        - bearerAuth: []
+        - teamAccessToken: []
       parameters:
-        - $ref: '#/components/parameters/CookAndRunId'
+        - $ref: '#/components/parameters/AccessTokenHeader'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/TeamUpdate' }
+      responses:
+        '200': { description: 'Team updated. Empty body.' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '500': { $ref: '#/components/responses/InternalError' }
+    delete:
+      tags: [Team]
+      operationId: deleteTeam
+      summary: Delete a team (admin)
+      description: |
+        Deletes the team if it belongs to a project of the user and marks the project's plan as stale.
+        Both in one transaction. **No** emails are sent.
+        Unlike `cancel`, deletion is final and possible in any status.
+        The team's notes, its address and its queued/sent emails are deleted with it. The audit entries of the team
+        are kept on purpose (they are only deleted together with the whole project).
+
+        **Error scenarios:** team not found/foreign -> `404`. Not idempotent.
+      responses:
+        '200': { description: 'Team deleted. Empty body.' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /project/{project_id}/team/{team_id}/audit-log:
+    parameters:
+      - $ref: '#/components/parameters/ProjectId'
+      - $ref: '#/components/parameters/TeamId'
+    get:
+      tags: [Audit Log]
+      operationId: getTeamAuditLog
+      summary: Change log of a team
+      description: |
+        Returns the log entries of the team, **newest first** (`created_at DESC`).
+        Defaults: `page=1`, `limit=50`; `limit` is clamped to 1-200 and `page` to at least 1
+        (no validation error for `0`, it is silently corrected).
+        A team holds at most 255 audit entries (update, cancel and resend-verification are rejected with `409` once the
+        log is full), so `total` is always exact. The offset is computed in 64 bit.
+
+        Entries are created on: creation (`created`), update (`updated`), cancellation (`canceled`),
+        resending the mail (`resend_verification_mail`). The action `plan_invalidated` exists in the enum.
+
+        **Error scenarios:** team not found, not in the project or project foreign -> `404`.
+      parameters:
+        - name: page
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 255, default: 1 }
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+      responses:
+        '200':
+          description: Page of the log.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AuditLogList' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /project/{project_id}/team/{team_id}/verify:
+    parameters:
+      - $ref: '#/components/parameters/ProjectId'
+      - $ref: '#/components/parameters/TeamId'
+    post:
+      tags: [Team Self-Service]
+      operationId: verifyTeamEmail
+      summary: Confirm the email address of a team
+      description: |
+        Confirms the email address. Needs **both** the team's access token (`x-access-token`) **and** the
+        `secret` of the confirmation link in the invitation mail. The secret is generated by the server, exists
+        only in that mail (never in an API response) and only its SHA-256 hash is stored; the team link the
+        guest keeps (token only) can not confirm the address. Deliberately a `POST` instead of a `GET` so that
+        mail scanners do not trigger the link. A JWT is **not** evaluated here.
+
+        **Behavior:** the secret is compared in constant time and is valid once: after a successful call it is
+        deleted. Every invitation mail (also a resent one, or one after the address was changed) carries a NEW
+        secret and invalidates the previous one. Confirming an already confirmed team is a no-op (`200`). A
+        confirmation is recorded in the team's history (`email_verified`).
+
+        **Error scenarios:** header missing -> `400` (`Missing required header: x-access-token`); body invalid
+        -> `400`/`422`; unknown token/team/project combination -> `404`; canceled team -> `409`; wrong, used
+        or replaced secret -> `403`.
+      security:
+        - teamAccessToken: []
+      parameters:
+        - name: x-access-token
+          in: header
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [secret]
+              properties:
+                secret: { type: string, minLength: 1, maxLength: 100, description: 'The `verify=` part of the confirmation link.' }
+      responses:
+        '200': { description: 'Email confirmed. Empty body.' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { description: 'The team has canceled.' }
+        '429': { description: 'Too many requests (stricter limit for this route).' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /project/{project_id}/team/{team_id}/person:
+    post:
+      tags: [Person]
+      operationId: createPerson
+      summary: Add a member to a team
+      description: |
+        Adds a member (never a main contact: that one is created with the team). Allowed for the organiser (JWT) and the
+        main contact (`x-access-token`); a member's own key can not add members (`403`).
+
+        The member gets a **key of its own** (`access_token` in the response, for the organiser and the main contact to
+        pass the link on) and, if an email address was given, **a mail with the link** to complete the details. A member
+        completes its details with `PATCH` and the own key; **dietary information (health data, Art. 9 GDPR) can only
+        be entered by the member itself with its own consent**, never by the main contact or on its behalf.
+
+        After `edit_deadline` the main contact can no longer add members (`400`); the organiser can. At most 20 persons per
+        team including the main contact (`400`). Rate limited like the other write endpoints.
+      security: [ { bearerAuth: [] }, { teamAccessToken: [] } ]
+      parameters:
+        - $ref: '#/components/parameters/ProjectId'
         - $ref: '#/components/parameters/TeamId'
       requestBody:
-        $ref: '#/components/requestBodies/UpdateTeamRequest'
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: { type: string, minLength: 1, maxLength: 200 }
+                mail: { type: string, format: email, maxLength: 254, nullable: true }
+                phone: { type: string, maxLength: 50, nullable: true }
+      responses:
+        '200': { description: 'Created.', content: { application/json: { schema: { $ref: '#/components/schemas/Person' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    get:
+      tags: [Person]
+      operationId: listPersons
+      summary: The persons of a team
+      description: |
+        Main contact first, then the members in the order they were added. **What a caller sees:**
+
+        | Caller | Main contact | Members |
+        |---|---|---|
+        | Organiser (JWT) | everything | everything incl. dietary information and key |
+        | Main contact (`x-access-token`) | everything about itself | name, mail, phone, key; of the dietary information only `has_diets`/`consented`, **never the text** |
+
+        A member's own key can not list the team (`403`). Canceled teams have no persons any more (`409` for the team key).
+      security: [ { bearerAuth: [] }, { teamAccessToken: [] } ]
+      parameters:
+        - $ref: '#/components/parameters/ProjectId'
+        - $ref: '#/components/parameters/TeamId'
+      responses:
+        '200': { description: 'The persons.', content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/Person' } } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /project/{project_id}/team/{team_id}/person/{person_id}:
+    parameters:
+      - $ref: '#/components/parameters/ProjectId'
+      - $ref: '#/components/parameters/TeamId'
+      - name: person_id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      tags: [Person]
+      operationId: getPerson
+      summary: One person
+      description: |
+        Authentication: JWT (organiser), `x-access-token` (main contact) **or `x-person-token`** (the member itself).
+        A wrong key, a person of another team or project and a missing person all answer `404 Person not found`, so a key
+        can not be guessed from the difference. The person's own key sees everything about itself (without echoing the key).
+      security: [ { bearerAuth: [] }, { teamAccessToken: [] }, { personAccessToken: [] } ]
+      responses:
+        '200': { description: 'The person.', content: { application/json: { schema: { $ref: '#/components/schemas/Person' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+    patch:
+      tags: [Person]
+      operationId: updatePerson
+      summary: Change a member (full overwrite)
+      description: |
+        * **Member (own key):** may change everything about itself. `diets` is new or changed -> `diets_consent_version`
+          is required (`400` without it); the server stores it with the time. Unchanged `diets` keep their record; empty
+          `diets` is the withdrawal and deletes the record.
+        * **Main contact (team key):** may keep name, mail and phone of a member in order. It can neither enter nor change
+          the member's dietary information: a non-empty `diets` that differs from what is stored answers `403`.
+          A new mail address sends the member the link there.
+        * **Organiser (JWT):** everything; dietary information entered by him has no consent record and is not passed on in the plan.
+
+        The **main contact** itself is part of the team: change it with the team (`400` here).
+
+        After `edit_deadline` only the withdrawal (deleting `diets`, nothing else changed) is accepted from members and
+        the main contact; the organiser is not held back.
+      security: [ { bearerAuth: [] }, { teamAccessToken: [] }, { personAccessToken: [] } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: { type: string, minLength: 1, maxLength: 200 }
+                mail: { type: string, format: email, maxLength: 254, nullable: true }
+                phone: { type: string, maxLength: 50, nullable: true }
+                diets: { type: string, maxLength: 500, nullable: true }
+                diets_consent_version: { type: string, maxLength: 40, nullable: true }
+      responses:
+        '200': { description: 'The person.', content: { application/json: { schema: { $ref: '#/components/schemas/Person' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      tags: [Person]
+      operationId: deletePerson
+      summary: Delete a member and everything about them
+      description: |
+        Possible at any time, also after `edit_deadline` (Art. 17 GDPR). Allowed for the member itself, the main contact
+        and the organiser. The main contact can not be deleted on its own (`400`): it goes when the team cancels.
+      security: [ { bearerAuth: [] }, { teamAccessToken: [] }, { personAccessToken: [] } ]
+      responses:
+        '200': { description: 'Deleted. Empty body.' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /project/{project_id}/team/{team_id}/person/{person_id}/primary:
+    parameters:
+      - $ref: '#/components/parameters/ProjectId'
+      - $ref: '#/components/parameters/TeamId'
+      - name: person_id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    post:
+      tags: [Person]
+      operationId: makePersonPrimary
+      summary: Make a member the main contact
+      description: |
+        Authentication: JWT (organiser) or `x-access-token` (the team key, i.e. everyone who has the team link).
+        A member's own key may not do it (`404`). After `edit_deadline` only the organiser may.
+
+        The main contact is part of the team, so the team's **mail, phone, dietary information and `contact_name` become
+        those of the new main contact**; dietary information and its consent record stay with the person they belong to.
+        The former main contact becomes a member with an own key (and gets the link by mail if they have an address).
+        If the mail address of the team changes with it, it is not confirmed any more: the new address gets the
+        confirmation mail again (as after a change of the address in the team data).
+
+        Making the main contact the main contact again does nothing (`200`).
+      security: [ { bearerAuth: [] }, { teamAccessToken: [] } ]
+      responses:
+        '200': { description: 'The new main contact.', content: { application/json: { schema: { $ref: '#/components/schemas/Person' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /project/{project_id}/team/{team_id}/cancel:
+    parameters:
+      - $ref: '#/components/parameters/ProjectId'
+      - $ref: '#/components/parameters/TeamId'
+    post:
+      tags: [Team Self-Service]
+      operationId: cancelTeam
+      summary: Cancel a team and delete its personal data (self-service)
+      description: |
+        A participant cancels their team. **Canceling and deleting the own data is one action**: the team gets
+        `status=canceled` and `canceled_at`, and everything personal is deleted at once: mail, phone, address, members,
+        diets (with the consent record), the age confirmation and the account the team registered with. What stays for
+        the organiser is the team name, his own notes and the fact that the team canceled. Earlier audit entries of the
+        team are anonymised, mails that are still queued for the team are deleted.
+        Authentication only via `x-access-token`. There is no body.
+
+        The cancellation is possible **at any time**, also after `edit_deadline` (Art. 7 Abs. 3 and Art. 17 GDPR
+        do not depend on a deadline).
+
+        **Flow (one transaction):**
+        1. Lock the team by token -> `404` if the combination is wrong.
+        2. If the team is already canceled -> `200` immediately (idempotent, no further actions).
+           Otherwise, if the audit log of the team already holds 255 entries -> `409` (the cancellation would have to
+           write another entry).
+        3. Load the share configuration -> `404` if none exists.
+        4. Delete the personal data, empty the address, delete queued mails, anonymise the audit entries.
+        5. Audit entry `canceled`, mark the plan stale.
+        6. With `notify_admin_on_cancel` and an admin email: write an admin notification to the outbox.
+
+        It is **not** checked whether the email address is verified.
+
+        **Error scenarios:** header missing -> `400`.
+      security:
+        - teamAccessToken: []
+      parameters:
+        - name: x-access-token
+          in: header
+          required: true
+          schema: { type: string }
+      responses:
+        '200': { description: 'Team canceled (or already was). Empty body.' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /project/{project_id}/team/{team_id}/resend-verification:
+    parameters:
+      - $ref: '#/components/parameters/ProjectId'
+      - $ref: '#/components/parameters/TeamId'
+    post:
+      tags: [Team Self-Service]
+      operationId: resendTeamVerification
+      summary: Resend the invitation/verification mail
+      description: |
+        Puts the invitation mail (with access token and, if applicable, the verification link) into the email
+        outbox again. The body stays empty.
+
+        **Authentication:** a valid JWT = admin (takes precedence), otherwise `x-access-token` = participant.
+        An invalid bearer token results in `401`; a valid token without the `user` permission results in `403`.
+        If both are missing -> `400`.
+
+        **Flow (one transaction):**
+        1. Lock the team: admin -> the team must belong to a project of the user; participant -> the token must match.
+           Otherwise `404` (`Team with id ... not found`; for the token path with `user id NONE`).
+        2. **Participants only:** if the mail was already resent **3 times** (`verification_resend_count >= 3`)
+           -> `409` (`Verification resend limit reached for team ...`). Admins are unlimited.
+        3. For admins and participants: the audit log of the team already holds 255 entries -> `409`
+           (`Audit log of team ... is full ...`).
+        4. The team has no email address -> `400` (`Missing required field mail ...`; the id in the message is the team id).
+        5. **Participants only:** increment the counter.
+        6. Audit entry `resend_verification_mail`.
+        7. Load the share configuration (`404` if none exists) and the project, then write the mail to the outbox.
+
+        Canceled or already confirmed teams are **not** excluded.
+        The mail is only put into the outbox; delivery depends on the email worker (see `createTeam`).
+      security:
+        - bearerAuth: []
+        - teamAccessToken: []
+      parameters:
+        - $ref: '#/components/parameters/AccessTokenHeader'
+      responses:
+        '200': { description: 'Mail queued in the outbox. Empty body.' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /project/{project_id}/team/{team_id}/notes:
+    parameters:
+      - $ref: '#/components/parameters/ProjectId'
+      - $ref: '#/components/parameters/TeamId'
+    get:
+      tags: [Note]
+      operationId: listTeamNotes
+      summary: List the notes of a team
+      description: |
+        First checks (in one transaction) that the team belongs to the project **and** the project belongs to the
+        user (`SELECT ... FOR UPDATE` on the team row), then reads all notes **ascending by `created`**.
+        No pagination.
+
+        The code contains a `sort` enum (`created_asc`/`created_desc`) but the handler does **not** evaluate it;
+        there is no query parameter and the order is always `created ASC`.
+
+        **Error scenarios:** team not found, not in the project or project foreign -> `404`
+        (`Team with id ... not found`). A team without notes returns `200` with an empty list.
       responses:
         '200':
-          description: Team updated successfully
+          description: Notes of the team (possibly empty).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/NoteList' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /project/{project_id}/team/{team_id}/note/{note_id}:
+    parameters:
+      - $ref: '#/components/parameters/ProjectId'
+      - $ref: '#/components/parameters/TeamId'
+      - name: note_id
+        in: path
+        required: true
+        description: Client-chosen id of the note.
+        schema: { type: string, format: uuid }
+    post:
+      tags: [Note]
+      operationId: createTeamNote
+      summary: Create a note for a team
+      description: |
+        Creates a note with a **client-chosen id**; the server sets `created` to the current time.
+
+        **Flow (one transaction):** team/project/owner check (-> `404`), then `INSERT`.
+        If the `note_id` already exists (unique violation 23505) the answer is `409`
+        (`Note with id ... already exists`) and the existing note stays unchanged.
+
+        It is **not** checked whether the team is canceled.
+
+        **Error scenarios:** `headline` empty/over 200 characters, `content` empty/over 50,000 characters,
+        invalid JSON -> `400`; team/project not found or foreign -> `404`; id exists -> `409`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/NoteCreate' }
+      responses:
+        '200': { description: 'Note created. Empty body.' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '500': { $ref: '#/components/responses/InternalError' }
+    delete:
+      tags: [Note]
+      operationId: deleteTeamNote
+      summary: Delete a note
+      description: |
+        Deletes the note if it belongs to the team, the team belongs to the project and the project belongs to
+        the user (a single `DELETE ... WHERE team_id IN (...)`).
+
+        **Error scenarios:** note/team/project not found or foreign -> `404` (`Note with id ... not found`).
+        Not idempotent.
+      responses:
+        '200': { description: 'Note deleted. Empty body.' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /project/{project_id}/share_team_config/public:
+    parameters:
+      - $ref: '#/components/parameters/ProjectId'
+    get:
+      tags: [Sharing]
+      operationId: getPublicShareTeamConfig
+      summary: Registration settings for the share link page (no authentication)
+      description: |
+        **Public, read-only.** Returns what the registration page behind a share link needs: project name,
+        invitation text, allowed and required fields, `max_teams`, deadlines, whether the email must be verified, and two facts the pages explain themselves with (`registration_full`, `plan_published`).
+        Also used by the team page behind the participant's personal link (`edit_deadline`, review notices).
+        The organiser's notification settings (`notify_admin_*`) are **not** part of the response.
+
+        The project id in the link acts as the shared secret (random UUID); the same id already allows
+        `POST /project/{project_id}/team/{team_id}`.
+
+        **Error scenarios:** project not found -> `404`; the project has no share configuration -> `404`.
+      security:
+        - {}
+      responses:
+        '200':
+          description: Public registration settings.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/Team'
-        '400':
-          $ref: '#/components/responses/BadRequestError'
-        '401':
-          $ref: '#/components/responses/UnauthorizedError'
-        '404':
-          $ref: '#/components/responses/NotFoundError'
-        '422':
-          $ref: '#/components/responses/ValidationError'
-        '500':
-          $ref: '#/components/responses/InternalServerError'
-      tags:
-        - Teams
-
-    delete:
-      summary: Delete a team
-      description: Permanently removes a team from the cook and run event.
-      operationId: deleteTeam
-      parameters:
-        - $ref: '#/components/parameters/CookAndRunId'
-        - $ref: '#/components/parameters/TeamId'
-      responses:
-        '204':
-          description: Team deleted successfully
-        '401':
-          $ref: '#/components/responses/UnauthorizedError'
-        '404':
-          $ref: '#/components/responses/NotFoundError'
-        '500':
-          $ref: '#/components/responses/InternalServerError'
-      tags:
-        - Teams
-
-  /cook_and_run/{cookAndRunId}/team/{teamId}/notes:
+                type: object
+                required: [project_name, event_date, invite_text, default_language, require_email_verification, default_needs_check, allowed_fields, required_fields, review_trigger_fields, registration_full, plan_published, created]
+                properties:
+                  project_name: { type: string }
+                  event_date: { type: string, format: date-time, description: 'The day of the event.' }
+                  invite_text: { type: string }
+                  default_language: { type: string, enum: [de, en], description: 'The language the registration page opens in. The guest can switch.' }
+                  require_email_verification: { type: boolean }
+                  default_needs_check: { type: boolean }
+                  allowed_fields:
+                    type: array
+                    description: What a guest may enter (name and address are always asked). Only these are shown and stored.
+                    items: { type: string, enum: [mail, phone, members, diets] }
+                  required_fields:
+                    type: array
+                    description: What a guest has to enter (subset of `allowed_fields`).
+                    items: { type: string, enum: [mail, phone, members, diets] }
+                  max_teams: { type: integer, nullable: true }
+                  registration_deadline: { type: string, format: date-time, nullable: true }
+                  edit_deadline: { type: string, format: date-time, nullable: true }
+                  review_trigger_fields:
+                    type: array
+                    items: { type: string, enum: [mail, phone, members, diets] }
+                  registration_full: { type: boolean, description: '`max_teams` is reached (canceled teams do not count): no registration is possible. The number of registrations is not public.' }
+                  plan_published: { type: boolean, description: 'The organiser has chosen a design, so teams may see their plan.' }
+                  created: { type: string, format: date-time }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /project/{project_id}/share_team_config:
+    parameters:
+      - $ref: '#/components/parameters/ProjectId'
     get:
-      summary: Get all notes for a team
-      description: Returns all notes and comments associated with a specific team.
-      operationId: getTeamNotes
-      parameters:
-        - $ref: '#/components/parameters/CookAndRunId'
-        - $ref: '#/components/parameters/TeamId'
-        - name: sort
-          in: query
-          required: false
-          schema:
-            type: string
-            enum: [created_asc, created_desc]
-            default: created_desc
+      tags: [Sharing]
+      operationId: getShareTeamConfig
+      summary: Read the share configuration
+      description: |
+        Returns the configuration that controls how teams may register themselves for a project
+        (see team self-service). The configuration has the same id as the project (1:1).
+
+        **Error scenarios:** project not found/foreign -> `404` (`Project with id ... not found`);
+        the project has no configuration yet -> `404` (`Sharing configuration with id ... not found`).
       responses:
         '200':
-          description: List of team notes
+          description: Current configuration.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ShareTeamConfig' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
+    post:
+      tags: [Sharing]
+      operationId: createShareTeamConfig
+      summary: Create the share configuration (upsert)
+      description: |
+        Checks project and owner (`404`) and then runs `INSERT ... ON CONFLICT (id) DO UPDATE`.
+        **If a configuration already exists it is overwritten completely without error** (no `409`;
+        this endpoint is intentionally not part of the `409` create semantics).
+        `POST` and `PATCH` behave **identically**.
+
+        `created` is set to the current server time on every call (also when overwriting).
+
+        **Required fields:** `invite_text`, the three `notify_admin_on_*`, `require_email_verification`,
+        `default_needs_check`, `required_fields`, `review_trigger_fields`. Optional (also `null`):
+        `max_teams`, `registration_deadline`, `edit_deadline`.
+        There is **no** consistency check between the fields (e.g. order of the deadlines).
+
+        **Error scenarios:** validation errors (see schema), missing required fields, unknown
+        `required_field` value -> `400`; project not found/foreign -> `404`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ShareTeamConfigInput' }
+      responses:
+        '200': { description: 'Configuration saved. Empty body.' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
+    patch:
+      tags: [Sharing]
+      operationId: updateShareTeamConfig
+      summary: Update the share configuration (upsert)
+      description: |
+        Technically the same as `POST`: the whole record is replaced (no partial update).
+        If no configuration exists yet it is **created** (no `404` for the configuration itself).
+        Only the project is checked; the code comment claiming that the existing configuration is fetched first
+        does not apply. `created` is set anew.
+
+        **Error scenarios:** same as `POST`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ShareTeamConfigInput' }
+      responses:
+        '200': { description: 'Configuration saved. Empty body.' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
+    delete:
+      tags: [Sharing]
+      operationId: deleteShareTeamConfig
+      summary: Delete the share configuration
+      description: |
+        Deletes the configuration of the project (project/owner are checked first).
+        Teams that already registered are **not** touched. Without a configuration, participants can neither
+        register, edit (with token), cancel nor request a new verification mail.
+
+        **Error scenarios:** project not found/foreign -> `404`; no configuration -> `404`
+        (`Sharing configuration with id ... not found`). Not idempotent.
+      responses:
+        '200': { description: 'Configuration deleted. Empty body.' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /project/{project_id}/plan:
+    parameters:
+      - $ref: '#/components/parameters/ProjectId'
+    get:
+      tags: [Plan]
+      operationId: getPlan
+      summary: Read the overall plan of the project
+      description: |
+        Returns the stored plan (list of "hostings": which course is hosted by which team and which teams are guests).
+        The plan has the same id as the project (1:1). `stale_since` is only present if the plan is marked as **stale**.
+
+        The plan is **not computed** by the server; the client stores it via `PATCH`. It is marked stale automatically
+        when the end point changes, a team is created, deleted or canceled, or a team's address changes.
+
+        **Error scenarios:** no plan exists **or** the project is unknown/foreign -> `404`
+        (`Plan in project ... with user id ... not found`); the two cases cannot be distinguished.
+      responses:
+        '200':
+          description: The plan.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Plan' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
+    patch:
+      tags: [Plan]
+      operationId: upsertPlan
+      summary: Save the plan (upsert)
+      description: |
+        Stores the plan as a JSON document; an existing plan is **replaced completely**, a missing one is created.
+        Saving always sets `stale_at` to `NULL`: a newly saved plan counts as up to date.
+
+        **Validation:** every hosting is validated (`validate(nested)`): `guest_list` must contain **1 to 5** entries,
+        otherwise `400` (`must contain between 1 and 5 guests`).
+        There is no length limit on `hosting_list` itself (an empty list is accepted).
+
+        **Not checked:** whether the course ids (`name`) and team ids (`host`, `guest_list`) exist or belong to the
+        project, and whether teams are scheduled twice. If the plan later references non-existent courses/teams,
+        `GET .../team/{team_id}/plan` fails with `500`.
+
+        **Error scenarios:** invalid JSON / not UUIDs / validation errors -> `400`; project unknown/foreign -> `404`
+        (`Project with id ... not found`).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PlanUpdate' }
+      responses:
+        '200': { description: 'Plan saved, stale marker removed. Empty body.' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
+    delete:
+      tags: [Plan]
+      operationId: deletePlan
+      summary: Delete the plan
+      description: |
+        Deletes the plan of the project. **Error scenarios:** no plan exists or the project is unknown/foreign -> `404`
+        (`Plan in project ... not found`). Not idempotent.
+      responses:
+        '200': { description: 'Plan deleted. Empty body.' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /project/{project_id}/plan/confirm:
+    parameters:
+      - $ref: '#/components/parameters/ProjectId'
+    post:
+      tags: [Plan]
+      operationId: confirmPlan
+      summary: Confirm a stale plan as still valid
+      description: |
+        Sets `stale_at` to `NULL` without changing the plan content. Intended for the case that the plan was marked
+        stale by a change (e.g. a new address) but the admin wants to keep it unchanged.
+        If the plan is already up to date the call is a harmless `200`.
+
+        **Error scenarios:** no plan exists or the project is unknown/foreign -> `404`.
+      responses:
+        '200': { description: 'Plan is now marked as up to date. Empty body.' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /project/{project_id}/plan/send-route-mails:
+    parameters:
+      - $ref: '#/components/parameters/ProjectId'
+    post:
+      tags: [Plan]
+      operationId: sendRouteMails
+      summary: Queue route mails for selected teams
+      description: |
+        For every given team, writes a **"route updated" mail** to the email outbox and stores a hash
+        (`last_route_hash`) of the order of hosts at which the team is a guest or the host itself.
+        Everything runs in **one transaction**: on any error nothing is written.
+
+        **Flow:**
+        1. Load the project -> `404` if unknown/foreign.
+        2. Load the teams that match the ids **and** belong to the project. If the count differs from the number of
+           sent ids (unknown/foreign id **or duplicate id**) -> `400`
+           (`One or more team ids in the provided list are invalid for this project`).
+        3. **If no plan exists -> `200`, nothing happens** (no mail, no error).
+        4. **If the plan is stale -> `409`** (`Plan for project ... is stale and must be confirmed or recomputed
+           before sending route emails`). Save it again via `PATCH .../plan` or confirm it via
+           `POST .../plan/confirm` first.
+        5. Per team: status `canceled` -> `400`; no email address -> `400` (the exact cause, `TeamCanceled` or
+           `TeamMissingEmail`, is only logged, the message is always the same); otherwise store the hash and write the
+           mail to the outbox. Teams that do not appear in the plan also receive a mail (empty path).
+
+        **Notes:** it is not checked whether the route changed since the last mail; a mail is always sent.
+        Delivery is asynchronous by the email worker (see `createTeam`).
+        The hash is based on `DefaultHasher` and is not stable across Rust versions.
+
+        **Error scenarios:** `sent_to_team_ids` empty or more than 128 entries, not UUIDs -> `400`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RouteMailTrigger' }
+      responses:
+        '200': { description: 'Mails queued (or no plan exists). Empty body.' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /project/{project_id}/team/{team_id}/plan:
+    parameters:
+      - $ref: '#/components/parameters/ProjectId'
+      - $ref: '#/components/parameters/TeamId'
+    get:
+      tags: [Plan]
+      operationId: getTeamPlan
+      summary: Personal plan of a team (admin or participant)
+      description: |
+        Returns what a single team needs to know: whom it hosts (`host`, `host_guest`) and where it goes for which
+        course (`visitations`). Contact emails and access tokens of other teams are **not** returned.
+
+        **Authentication (one of the two):** a valid bearer JWT (admin; the team must belong to a project of the user)
+        or `x-access-token` (participant). A valid JWT takes precedence. A bearer token that is present but invalid or
+        expired results in `401`; if no bearer token is sent and the header is missing -> `400`.
+        A valid bearer token without the `user` permission results in `403`.
+
+        **Computation (from the stored plan):**
+        * `visitations`: all hostings where the team is a **guest**, **and** all where it is the **host** itself
+          (then the `HostDTO` is the team itself), in the order of the plan list.
+        * `host_guest`: guests of the hosting where the team is the host. If the team hosts **several** courses, only
+          the guest list of the **last** hosting is returned.
+        * A team that is **not released** gets no plan: `403` (`Team has not been released yet; the plan is not
+          available`). Not released means: status `review`, or the mail address is not confirmed although the share
+          config has `require_email_verification`. Such a registration must not read the addresses and phone numbers
+          of other teams (Art. 5 Abs. 1 lit. c, Art. 25, Art. 32 GDPR). The project owner (JWT) is not held back.
+        * A **canceled** team that authenticates with its `x-access-token` gets no plan any more: `409`
+          (`Team has canceled its participation; no data is available`). The project owner (JWT) still sees it.
+
+        **Error scenarios:**
+        * invalid bearer token -> `401`; valid token without the `user` permission -> `403`
+        * neither bearer token nor `x-access-token` -> `400`
+        * admin: team not found/foreign -> `404`; token: wrong combination -> `404`
+        * token of a canceled team -> `409`
+        * no plan exists -> `404` (`Plan in project ... with user id NONE|<sub> not found`)
+        * plan is stale (`stale_at` set) -> `409` (`Plan for project ... is stale ...`). The plan must first be saved
+          again via `PATCH .../plan` or confirmed via `POST .../plan/confirm`.
+        * plan references non-existent teams/courses -> `500`
+      security:
+        - bearerAuth: []
+        - teamAccessToken: []
+      parameters:
+        - $ref: '#/components/parameters/AccessTokenHeader'
+      responses:
+        '200':
+          description: Plan of the team.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TeamPlan' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /project/{project_id}/designs:
+    parameters:
+      - $ref: '#/components/parameters/ProjectId'
+    get:
+      tags: [Design]
+      operationId: listDesigns
+      summary: List the designs of a project (owner)
+      description: |
+        Returns the designs of the project without any design content or image data, plus the id of the active design
+        (or `null`). At most 8 designs exist per project, so the list is not paginated.
+        Project unknown/foreign -> `404`.
+      responses:
+        '200':
+          description: Designs of the project.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DesignList' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /project/{project_id}/design/{design_id}:
+    parameters:
+      - $ref: '#/components/parameters/ProjectId'
+      - $ref: '#/components/parameters/DesignId'
+    post:
+      tags: [Design]
+      operationId: createDesign
+      summary: Create a design (owner)
+      description: |
+        Like all create endpoints the **id is chosen by the client** (UUID in the path) and the answer is `200` with
+        an empty body. A design starts with revision 1 (`ETag: "1"` on the next `GET`).
+
+        The body is size-limited **before** it is read (256 KiB), checked for duplicate keys and nesting depth, parsed
+        strictly (unknown fields are rejected, `kind.type` must be `text`, `image` or `shape`) and validated against
+        every rule of the `Design` schema. Text is stored as opaque plain text and returned unchanged; the server never
+        interprets placeholders and never produces HTML.
+
+        **Limits:** 8 designs per project, 60 elements, 60 image entries (at most 12 uploads), names 60 characters,
+        text 2,000 characters; `Content-Type` must be `application/json`.
+
+        **Error scenarios:** broken JSON/UTF-8 -> `400`; wrong content type -> `415`; body > 256 KiB -> `413`;
+        any rule violation (the message names the field, never the value), an uploaded image that does not exist in this
+        project -> `422`; the id is already used in this project -> `409`; 8 designs already -> `400`;
+        write rate limit -> `429`; project unknown/foreign -> `404`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Design' }
+      responses:
+        '200': { description: Design created. Empty body. }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/InternalError' }
+    get:
+      tags: [Design]
+      operationId: getDesign
+      summary: Read a complete design (owner)
+      description: |
+        Returns the design in the wire format (no design id in the body). For uploaded images the read-only fields
+        `content_type`, `width`, `height`, `bytes` and `sha256` are added to the `images` entry. The `ETag` is the
+        revision (`"<n>"`) and has to be sent as `If-Match` when the design is replaced. `If-None-Match` is supported
+        (`304`).
+
+        Headers: `Content-Type: application/json; charset=utf-8`, `X-Content-Type-Options: nosniff`,
+        `Cache-Control: private, no-cache`, `Vary: Authorization, X-Access-Token`.
+      responses:
+        '200':
+          description: The design.
+          headers:
+            ETag: { description: 'Revision, e.g. `"3"`.', schema: { type: string } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Design' }
+        '304': { description: Not modified. }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
+    patch:
+      tags: [Design]
+      operationId: updateDesign
+      summary: Replace a design (owner, optimistic locking)
+      description: |
+        Replaces the whole design (like the other `PATCH` endpoints the full body is sent). **`If-Match` is
+        mandatory** and must be the strong ETag `"<revision>"` from the last read: without it `428` (checked before the
+        body is read), with a stale or malformed value (`*` and weak ETags included) `412`. There is no
+        "last write wins". Design, image references and the removal of images that are no longer referenced happen in
+        one transaction; images that were removed from this design and are not used by another design are deleted
+        immediately.
+
+        All rules of `POST` apply. Read-only image fields in the body are accepted and ignored. The new revision is
+        returned as `ETag`; the body is empty.
+      parameters:
+        - name: If-Match
+          in: header
+          required: true
+          schema: { type: string, example: '"3"' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Design' }
+      responses:
+        '200':
+          description: Design replaced. Empty body.
+          headers:
+            ETag: { description: New revision, schema: { type: string } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '412': { $ref: '#/components/responses/PreconditionFailed' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+        '428': { $ref: '#/components/responses/PreconditionRequired' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/InternalError' }
+    delete:
+      tags: [Design]
+      operationId: deleteDesign
+      summary: Delete a design (owner)
+      description: |
+        Deleting the active design makes `active` `null`. Images that were only used by this design are deleted
+        with it. Not idempotent (`404` the second time).
+      responses:
+        '200': { description: Design deleted. Empty body. }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /project/{project_id}/active_design:
+    parameters:
+      - $ref: '#/components/parameters/ProjectId'
+    patch:
+      tags: [Design]
+      operationId: setActiveDesign
+      summary: Set or clear the active design (owner)
+      description: |
+        The active design is the only one that participants can see. `{"design_id": null}` clears it. The key
+        `design_id` is required. Setting does not change the revision of any design.
+
+        **Error scenarios:** design not found in this project -> `404`; missing/extra/mistyped fields and broken
+        JSON -> `400` (like every other body validated by `ValidatedJson`); write rate limit -> `429`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ActiveDesignRequest' }
+      responses:
+        '200': { description: Active design changed. Empty body. }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /project/{project_id}/design_image/{image_id}:
+    parameters:
+      - $ref: '#/components/parameters/ProjectId'
+      - $ref: '#/components/parameters/DesignImageId'
+    post:
+      tags: [Design]
+      operationId: uploadDesignImage
+      summary: Upload an image (owner)
+      description: |
+        The body is the **raw image** (not JSON, not base64); the client chooses `image_id`. Accepted: PNG, JPEG,
+        WebP, at most 2 MiB (`413` beyond), at most 4096 px per side and 16 megapixels. SVG, HTML, PDF, GIF, ICO, TIFF,
+        HEIC, animated images and everything else -> `415`. Undecodable/truncated files, empty bodies, too large
+        dimensions -> `422`.
+
+        The type is determined from the bytes only; the client's `Content-Type` and any file name are ignored.
+        The image is decoded and **written anew** (PNG, or JPEG for JPEG input; WebP becomes PNG). This removes EXIF
+        (GPS, device data, timestamps), ICC profiles, comments and appended data; the EXIF orientation is applied to
+        the pixels first. Only the re-encoded result is stored and `sha256` is computed over it.
+
+        **Idempotent:** the same `image_id` with the same bytes -> `200` with the same response again; the same
+        `image_id` with different bytes -> `409`. (Compared by the hash of the uploaded bytes.) The same id in another
+        project is independent.
+
+        **Quotas per project:** 12 uploaded images and 10 MiB of stored (re-encoded) bytes -> `400` beyond. Uploads
+        that no design references are deleted after 24 hours. Rate limit: 20 uploads/min per project and 60/min per
+        user, per pod (`429` with `Retry-After`; also when the pod is busy decoding other images).
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema: { type: string, format: binary }
+          image/png:
+            schema: { type: string, format: binary }
+          image/jpeg:
+            schema: { type: string, format: binary }
+          image/webp:
+            schema: { type: string, format: binary }
+      responses:
+        '200':
+          description: Image stored (or the same upload repeated).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DesignImageMeta' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '413': { $ref: '#/components/responses/PayloadTooLarge' }
+        '415': { $ref: '#/components/responses/UnsupportedMediaType' }
+        '422': { $ref: '#/components/responses/Unprocessable' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/InternalError' }
+    get:
+      tags: [Design]
+      operationId: getDesignImage
+      summary: Fetch an image of the project (owner)
+      description: |
+        Returns the stored (re-encoded) bytes. Headers set by the server: `Content-Type` (`image/png` or `image/jpeg`),
+        `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; sandbox`,
+        `Content-Disposition: inline` (no file name), `Cache-Control: private, max-age=31536000, immutable`,
+        `Cross-Origin-Resource-Policy: same-site`, `ETag: "<sha256>"`. The client loads images with `fetch` and
+        its auth header (CORS), since `<img src>` cannot send headers.
+      responses:
+        '200':
+          description: The image.
+          content:
+            image/png: { schema: { type: string, format: binary } }
+            image/jpeg: { schema: { type: string, format: binary } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/InternalError' }
+    delete:
+      tags: [Design]
+      operationId: deleteDesignImage
+      summary: Delete an image (owner)
+      description: |
+        Only allowed while no design references the image (`409` otherwise). Not idempotent.
+      responses:
+        '200': { description: Image deleted. Empty body. }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '429': { $ref: '#/components/responses/TooManyRequests' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /project/{project_id}/team/{team_id}/design:
+    parameters:
+      - $ref: '#/components/parameters/ProjectId'
+      - $ref: '#/components/parameters/TeamId'
+    get:
+      tags: [Design]
+      operationId: getTeamDesign
+      summary: The active design (participant, read only)
+      description: |
+        Returns the **active** design of the project in the wire format with image metadata, and nothing else: no
+        design id, revision, timestamps or owner data; no drafts, no other designs.
+
+        **Authentication (one of the two):** `x-access-token` of this team (participant; **never** in the URL, a token
+        in the query string is ignored and answered with `400`), or the owner's bearer JWT (preview). A bearer token
+        that is present but invalid -> `401`. The `ETag` is an opaque validator; `If-None-Match` is supported (`304`).
+        `Cache-Control: private, no-cache`.
+
+        **Error scenarios:** neither JWT nor token -> `400`; wrong token, team of another project, unknown team
+        (indistinguishable) -> `404`; no active design -> `404`; **canceled team** -> `409`
+        (`Team has canceled its participation; no data is available`).
+      security:
+        - bearerAuth: []
+        - teamAccessToken: []
+      parameters:
+        - $ref: '#/components/parameters/AccessTokenHeader'
+      responses:
+        '200':
+          description: The active design.
+          headers:
+            ETag: { schema: { type: string } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Design' }
+        '304': { description: Not modified. }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /project/{project_id}/team/{team_id}/design/images/{image_id}:
+    parameters:
+      - $ref: '#/components/parameters/ProjectId'
+      - $ref: '#/components/parameters/TeamId'
+      - $ref: '#/components/parameters/DesignImageId'
+    get:
+      tags: [Design]
+      operationId: getTeamDesignImage
+      summary: An image of the active design (participant, read only)
+      description: |
+        Only images that the **active** design references are reachable (`404` for everything else, including images
+        that only a draft uses). Authentication, error scenarios and response headers as for the design and the
+        owner's image endpoint.
+      security:
+        - bearerAuth: []
+        - teamAccessToken: []
+      parameters:
+        - $ref: '#/components/parameters/AccessTokenHeader'
+      responses:
+        '200':
+          description: The image.
+          content:
+            image/png: { schema: { type: string, format: binary } }
+            image/jpeg: { schema: { type: string, format: binary } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /me/export:
+    get:
+      tags: [Privacy]
+      operationId: exportAccountData
+      summary: Export all data stored about the logged-in user (Art. 15, 20 GDPR)
+      description: |
+        Returns one JSON document (as a download) with all projects of the user: metadata, end point, courses,
+        registration configuration, plan, and all teams with their notes and audit entries. The secret access tokens
+        of the teams are **not** part of the export (they are credentials, not data about a person). Uploaded images
+        of designs are available through the design image endpoints.
+
+        The export is a consistent snapshot (one read-only transaction).
+      responses:
+        '200':
+          description: 'JSON document, sent as a download (header `Content-Disposition` = attachment).'
+          content:
+            application/json:
+              schema: { type: object }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '500': { $ref: '#/components/responses/InternalError' }
+  /me/terms:
+    get:
+      tags: [Privacy]
+      operationId: getTermsStatus
+      summary: Has the user accepted the current terms of use?
+      description: The terms of use contain the data processing agreement (Art. 28 GDPR). Without them no project can be created (`403`).
+      responses:
+        '200':
+          description: Status
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [current_version, accepted]
+                properties:
+                  current_version: { type: string, example: '2026-11-27' }
+                  accepted: { type: boolean }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    put:
+      tags: [Privacy]
+      operationId: acceptTerms
+      summary: Accept the current terms of use
+      description: Stores version and time as proof. Only the current version can be accepted (`400` otherwise). Idempotent.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [version]
+              properties:
+                version: { type: string }
+      responses:
+        '200':
+          description: Accepted
           content:
             application/json:
               schema:
                 type: object
                 properties:
-                  data:
-                    type: array
-                    items:
-                      $ref: '#/components/schemas/Note'
-                  pagination:
-                    $ref: '#/components/schemas/PaginationInfo'
-                required:
-                  - data
-                  - pagination
-        '401':
-          $ref: '#/components/responses/UnauthorizedError'
-        '404':
-          $ref: '#/components/responses/NotFoundError'
-        '500':
-          $ref: '#/components/responses/InternalServerError'
-      tags:
-        - Team Notes
-
-  /cook_and_run/{cookAndRunId}/team/{teamId}/note/{noteId}:
-    get:
-      summary: Get a specific note
-      description: Returns details of a specific note for a team.
-      operationId: getNote
-      parameters:
-        - $ref: '#/components/parameters/CookAndRunId'
-        - $ref: '#/components/parameters/TeamId'
-        - $ref: '#/components/parameters/NoteId'
-      responses:
-        '200':
-          description: Note details
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Note'
-        '401':
-          $ref: '#/components/responses/UnauthorizedError'
-        '404':
-          $ref: '#/components/responses/NotFoundError'
-        '500':
-          $ref: '#/components/responses/InternalServerError'
-      tags:
-        - Team Notes
-
-    post:
-      summary: Create a note for a team
-      description: Creates a new note or comment for a team. Can include dietary requirements, logistics, or other relevant information.
-      operationId: createTeamNote
-      parameters:
-        - $ref: '#/components/parameters/CookAndRunId'
-        - $ref: '#/components/parameters/TeamId'
-        - $ref: '#/components/parameters/NoteId'
-      requestBody:
-        $ref: '#/components/requestBodies/CreateNoteRequest'
-      responses:
-        '201':
-          description: Note created successfully
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Note'
-        '400':
-          $ref: '#/components/responses/BadRequestError'
-        '401':
-          $ref: '#/components/responses/UnauthorizedError'
-        '404':
-          $ref: '#/components/responses/NotFoundError'
-        '409':
-          description: Note with this ID already exists
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorResponse'
-        '422':
-          $ref: '#/components/responses/ValidationError'
-        '500':
-          $ref: '#/components/responses/InternalServerError'
-      tags:
-        - Team Notes
-
+                  current_version: { type: string }
+                  accepted: { type: boolean }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /me:
     delete:
-      summary: Delete a note
-      description: Permanently removes a note from a team.
-      operationId: deleteTeamNote
-      parameters:
-        - $ref: '#/components/parameters/CookAndRunId'
-        - $ref: '#/components/parameters/TeamId'
-        - $ref: '#/components/parameters/NoteId'
-      responses:
-        '204':
-          description: Note deleted successfully
-        '401':
-          $ref: '#/components/responses/UnauthorizedError'
-        '404':
-          $ref: '#/components/responses/NotFoundError'
-        '500':
-          $ref: '#/components/responses/InternalServerError'
-      tags:
-        - Team Notes
-
-  /cook_and_run/{cookAndRunId}/share_team_config:
-    post:
-      summary: Create team sharing configuration
+      tags: [Privacy]
+      operationId: eraseAccountData
+      summary: Delete all projects of the logged-in user (Art. 17 GDPR)
       description: |
-        Creates a public team registration configuration. This enables teams to self-register
-        for the event via a shared link without direct organizer involvement.
-      operationId: createShareTeamConfig
-      parameters:
-        - $ref: '#/components/parameters/CookAndRunId'
-      requestBody:
-        $ref: '#/components/requestBodies/CreateShareConfigRequest'
-      responses:
-        '201':
-          description: Sharing configuration created successfully
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ShareTeamConfigResponse'
-        '400':
-          $ref: '#/components/responses/BadRequestError'
-        '401':
-          $ref: '#/components/responses/UnauthorizedError'
-        '404':
-          $ref: '#/components/responses/NotFoundError'
-        '409':
-          description: Sharing configuration already exists
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/ErrorResponse'
-        '422':
-          $ref: '#/components/responses/ValidationError'
-        '500':
-          $ref: '#/components/responses/InternalServerError'
-      tags:
-        - Team Sharing
+        Deletes every project of the user with everything that belongs to it (teams, notes, addresses, audit entries,
+        queued mails, plan, designs, images). Each project is deleted in its own transaction; repeating the call is
+        safe and returns `deleted_projects: 0` when nothing is left.
 
-    get:
-      summary: Get team sharing configuration
-      description: Returns the public team registration configuration for the event.
-      operationId: getShareTeamConfig
+        Requires `?confirm=true` (protection against accidental calls). The identity at the auth server is not touched.
       parameters:
-        - $ref: '#/components/parameters/CookAndRunId'
+        - name: confirm
+          in: query
+          required: true
+          schema: { type: boolean }
       responses:
         '200':
-          description: Sharing configuration details
+          description: Number of deleted projects.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ShareTeamConfigResponse'
-        '401':
-          $ref: '#/components/responses/UnauthorizedError'
-        '404':
-          $ref: '#/components/responses/NotFoundError'
-        '500':
-          $ref: '#/components/responses/InternalServerError'
-      tags:
-        - Team Sharing
-
-    delete:
-      summary: Delete team sharing configuration
-      description: |
-        Disables public team registration by removing the sharing configuration.
-        Existing shared links will no longer work.
-      operationId: deleteShareTeamConfig
-      parameters:
-        - $ref: '#/components/parameters/CookAndRunId'
-      responses:
-        '204':
-          description: Sharing configuration deleted successfully
-        '401':
-          $ref: '#/components/responses/UnauthorizedError'
-        '404':
-          $ref: '#/components/responses/NotFoundError'
-        '500':
-          $ref: '#/components/responses/InternalServerError'
-      tags:
-        - Team Sharing
-
-  /cook_and_run/{cookAndRunId}/plan:
-    get:
-      summary: Get the event plan
-      description: Returns the generated plan including team assignments and walking routes.
-      operationId: getPlan
-      parameters:
-        - $ref: '#/components/parameters/CookAndRunId'
-      responses:
-        '200':
-          description: Event plan
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Plan'
-        '401':
-          $ref: '#/components/responses/UnauthorizedError'
-        '404':
-          $ref: '#/components/responses/NotFoundError'
-        '500':
-          $ref: '#/components/responses/InternalServerError'
-      tags:
-        - Event Planning
-
-    patch:
-      summary: Update the event plan
-      description: Updates the complete event plan including team assignments and walking routes.
-      operationId: updatePlan
-      parameters:
-        - $ref: '#/components/parameters/CookAndRunId'
-      requestBody:
-        $ref: '#/components/requestBodies/UpdatePlanRequest'
-      responses:
-        '200':
-          description: Event plan updated successfully
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Plan'
-        '400':
-          $ref: '#/components/responses/BadRequestError'
-        '401':
-          $ref: '#/components/responses/UnauthorizedError'
-        '404':
-          $ref: '#/components/responses/NotFoundError'
-        '422':
-          $ref: '#/components/responses/ValidationError'
-        '500':
-          $ref: '#/components/responses/InternalServerError'
-      tags:
-        - Event Planning
-
-    delete:
-      summary: Delete the event plan
-      description: Removes the generated plan, allowing it to be regenerated with new parameters.
-      operationId: deletePlan
-      parameters:
-        - $ref: '#/components/parameters/CookAndRunId'
-      responses:
-        '204':
-          description: Event plan deleted successfully
-        '401':
-          $ref: '#/components/responses/UnauthorizedError'
-        '404':
-          $ref: '#/components/responses/NotFoundError'
-        '500':
-          $ref: '#/components/responses/InternalServerError'
-      tags:
-        - Event Planning
-
-  /cook_and_run/{cookAndRunId}/plan_config:
-    get:
-      summary: Get plan configuration
-      description: Returns the configuration used for plan generation.
-      operationId: getPlanConfig
-      parameters:
-        - $ref: '#/components/parameters/CookAndRunId'
-      responses:
-        '200':
-          description: Plan configuration
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/PlanConfig'
-        '401':
-          $ref: '#/components/responses/UnauthorizedError'
-        '404':
-          $ref: '#/components/responses/NotFoundError'
-        '500':
-          $ref: '#/components/responses/InternalServerError'
-      tags:
-        - Event Planning
-
-    patch:
-      summary: Update plan configuration
-      description: Updates the configuration parameters for plan generation.
-      operationId: updatePlanConfig
-      parameters:
-        - $ref: '#/components/parameters/CookAndRunId'
-      requestBody:
-        $ref: '#/components/requestBodies/UpdatePlanConfigRequest'
-      responses:
-        '200':
-          description: Plan configuration updated successfully
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/PlanConfig'
-        '400':
-          $ref: '#/components/responses/BadRequestError'
-        '401':
-          $ref: '#/components/responses/UnauthorizedError'
-        '404':
-          $ref: '#/components/responses/NotFoundError'
-        '422':
-          $ref: '#/components/responses/ValidationError'
-        '500':
-          $ref: '#/components/responses/InternalServerError'
-      tags:
-        - Event Planning
-
-    delete:
-      summary: Delete plan configuration
-      description: Removes the plan configuration, resetting it to defaults.
-      operationId: deletePlanConfig
-      parameters:
-        - $ref: '#/components/parameters/CookAndRunId'
-      responses:
-        '204':
-          description: Plan configuration deleted successfully
-        '401':
-          $ref: '#/components/responses/UnauthorizedError'
-        '404':
-          $ref: '#/components/responses/NotFoundError'
-        '500':
-          $ref: '#/components/responses/InternalServerError'
-      tags:
-        - Event Planning
-
+                type: object
+                properties:
+                  deleted_projects: { type: integer, format: int64 }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '500': { $ref: '#/components/responses/InternalError' }
 components:
   securitySchemes:
     bearerAuth:
@@ -1054,713 +1883,741 @@ components:
       scheme: bearer
       bearerFormat: JWT
       description: |
-        JWT token from Auth0. Include in the Authorization header:
-        `Authorization: Bearer {token}`
-
+        Keycloak access token (RS256). The permission `user` is required (client role, realm role
+        or scope) on routes behind the auth middleware. See the API description.
+    teamAccessToken:
+      type: apiKey
+      in: header
+      name: x-access-token
+      description: Secret access token of a single team (self-service, no Keycloak login). Whoever holds it is the main contact of the team.
+    personAccessToken:
+      type: apiKey
+      in: header
+      name: x-person-token
+      description: Own key of a member of a team. Opens that person only.
   parameters:
-    CookAndRunId:
-      name: cookAndRunId
+    ProjectId:
+      name: project_id
       in: path
       required: true
-      description: Unique identifier (UUID) for the cook and run project
-      schema:
-        type: string
-        format: uuid
-      example: "123e4567-e89b-12d3-a456-426614174000"
-
-    CourseId:
-      name: courseId
-      in: path
-      required: true
-      description: Unique identifier (UUID) for the course
-      schema:
-        type: string
-        format: uuid
-      example: "456e7890-e12b-34c5-d678-901234567890"
-
+      description: ID of the project. An invalid UUID results in `400` (plain text).
+      schema: { type: string, format: uuid }
+    AccessTokenHeader:
+      name: x-access-token
+      in: header
+      required: false
+      description: |
+        Secret team token (UUID string chosen by the client when the team was created).
+        Only evaluated if **no** bearer JWT is sent. An invalid bearer JWT results in `401`.
+      schema: { type: string }
     TeamId:
-      name: teamId
+      name: team_id
       in: path
       required: true
-      description: Unique identifier (UUID) for the team
-      schema:
-        type: string
-        format: uuid
-      example: "789e0123-e45f-67g8-h901-234567890123"
-
-    NoteId:
-      name: noteId
+      description: ID of the team. An invalid UUID results in `400` (plain text).
+      schema: { type: string, format: uuid }
+    DesignId:
+      name: design_id
       in: path
       required: true
-      description: Unique identifier (UUID) for the note
-      schema:
-        type: string
-        format: uuid
-      example: "012e3456-e78h-90i1-j234-567890123456"
-
-  requestBodies:
-    CreateCookAndRunRequest:
+      description: ID of the design (assigned by the server). An invalid UUID results in `400` (plain text).
+      schema: { type: string, format: uuid }
+    DesignImageId:
+      name: image_id
+      in: path
       required: true
-      content:
-        application/json:
-          schema:
-            $ref: '#/components/schemas/CookAndRunCreateRequest'
-          example:
-            name: "Summer Cook & Run 2024"
-            userId: "auth0|user123"
-
-    UpdateMetaRequest:
-      required: true
-      content:
-        application/json:
-          schema:
-            type: object
-            required:
-              - name
-              - occur
-            properties:
-              name:
-                type: string
-                minLength: 1
-                maxLength: 200
-                description: New name for the project
-              occur:
-                type: string
-                format: date-time
-                description: When the event takes place (ISO 8601 format YYYY-MM-DDTHH:MM)
-            example:
-              name: "Updated Cook & Run"
-              occur: "2024-06-15T18:00"
-
-    UpdatePointRequest:
-      required: true
-      content:
-        application/json:
-          schema:
-            $ref: '#/components/schemas/Point'
-          example:
-            address: "Marienplatz 1, 80331 München, Germany"
-            name: "Central Meeting Point"
-            time: "18:00"
-            latitude: 48.137154
-            longitude: 11.575490
-
-    CreateCourseRequest:
-      required: true
-      content:
-        application/json:
-          schema:
-            type: object
-            required:
-              - name
-              - time
-            properties:
-              name:
-                type: string
-                minLength: 1
-                maxLength: 200
-                description: Course name (e.g., "Appetizers", "Main Course", "Dessert")
-              time:
-                type: string
-                pattern: "^([01]\\d|2[0-3]):[0-5]\\d$"
-                description: Time when this course is served (HH:MM format)
-            example:
-              name: "Appetizers"
-              time: "18:00"
-
-    UpdateCourseRequest:
-      required: true
-      content:
-        application/json:
-          schema:
-            type: object
-            properties:
-              name:
-                type: string
-                minLength: 1
-                maxLength: 200
-              time:
-                type: string
-                pattern: "^([01]\\d|2[0-3]):[0-5]\\d$"
-              has_multiple_hosts:
-                type: boolean
-                description: Whether this course can have multiple host teams
-
-    CreateTeamRequest:
-      required: true
-      content:
-        application/json:
-          schema:
-            $ref: '#/components/schemas/TeamCreateRequest'
-          example:
-            name: "The Cooking Ninjas"
-            userId: "auth0|user456"
-            address:
-              address: "Maximilianstrasse 10, 80539 München, Germany"
-              latitude: 48.158370
-              longitude: 11.579381
-            mail: "ninjas@example.com"
-            phone: "+49 89 123456789"
-            members: 4
-            diets: "2x vegetarian, 1x gluten-free"
-            needs_check: false
-
-    UpdateTeamRequest:
-      required: true
-      content:
-        application/json:
-          schema:
-            $ref: '#/components/schemas/TeamUpdateRequest'
-
-    CreateNoteRequest:
-      required: true
-      content:
-        application/json:
-          schema:
-            type: object
-            required:
-              - headline
-              - content
-            properties:
-              headline:
-                type: string
-                minLength: 1
-                maxLength: 200
-                description: Short headline for the note
-              content:
-                type: string
-                minLength: 1
-                maxLength: 5000
-                description: Detailed content of the note
-            example:
-              headline: "Dietary Requirements"
-              content: "2 vegetarians, 1 gluten-free, no nuts"
-
-    CreateShareConfigRequest:
-      required: true
-      content:
-        application/json:
-          schema:
-            $ref: '#/components/schemas/CreateShareConfigRequest'
-
-    UpdatePlanRequest:
-      required: true
-      content:
-        application/json:
-          schema:
-            $ref: '#/components/schemas/Plan'
-
-    UpdatePlanConfigRequest:
-      required: true
-      content:
-        application/json:
-          schema:
-            $ref: '#/components/schemas/PlanConfig'
-
+      description: ID of the image (a UUID chosen by the client for uploads). An invalid UUID results in `400` (plain text).
+      schema: { type: string, format: uuid }
   responses:
-    BadRequestError:
-      description: Invalid request parameters or format
+    BadRequest:
+      description: |
+        Invalid request. With JSON body `{"error": ...}` for validation/JSON errors and business
+        rule violations (limits, deadlines, ...); as plain text for invalid path/query parameters.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+        text/plain:
+          schema: { type: string }
+    Unauthorized:
+      description: |
+        Not authenticated. The middleware returns an **empty** body (header missing/invalid, token
+        invalid or expired). Handlers and the optional-auth routes return
+        `{"error": "Error while authorizing: ..."}` for an invalid bearer token, or
+        `{"error": "User ... is not authorized: ..."}` when a `userId` does not match the JWT `sub`.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Forbidden:
+      description: |
+        Token is valid but the `user` permission is missing. Routes behind the auth middleware return an
+        **empty** body; routes with optional/alternative authentication return
+        `{"error": "Forbidden: missing required permission 'user'"}`.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    NotFound:
+      description: |
+        Resource not found **or** owned by another user (not distinguishable for security reasons).
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    Conflict:
+      description: Conflict with the current state of the resource (e.g. the id already exists).
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+    InternalError:
+      description: Database, serialization or other internal error. The message is always `Internal Server Error`.
       content:
         application/json:
           schema:
-            $ref: '#/components/schemas/ErrorResponse'
-
-    UnauthorizedError:
-      description: Authentication required or token invalid/expired
+            allOf:
+              - $ref: '#/components/schemas/Error'
+            example: { error: Internal Server Error }
+    RequestTimeout:
+      description: The request exceeded the 30 second limit.
+    PayloadTooLarge:
+      description: |
+        Request body larger than the limit of the route (1 MiB; design routes: 256 KiB per design, 2 MiB per image).
+        The design routes answer with `{"error": ...}`.
+    TooManyRequests:
+      description: |
+        Rate limit exceeded: per IP (5 req/s, burst 20) for all routes; additionally per project and per user and
+        minute for the design write and upload routes (counted in the memory of each pod). Always with `Retry-After`.
+      headers:
+        Retry-After:
+          description: Seconds until the next request is allowed.
+          schema: { type: integer }
+    Unprocessable:
+      description: |
+        The body is valid JSON/an image but violates a rule (limit, range, forbidden character, invalid color,
+        unknown field, duplicate key, wrong `version`, unresolved reference, undecodable or too large image).
+        The message names the field, never the offending value.
       content:
         application/json:
-          schema:
-            $ref: '#/components/schemas/ErrorResponse'
-
-    NotFoundError:
-      description: Resource not found
+          schema: { $ref: '#/components/schemas/Error' }
+    UnsupportedMediaType:
+      description: Wrong `Content-Type` for a JSON body, or an upload that is not a PNG, JPEG or WebP (or is animated).
       content:
         application/json:
-          schema:
-            $ref: '#/components/schemas/ErrorResponse'
-
-    ValidationError:
-      description: Request validation failed
+          schema: { $ref: '#/components/schemas/Error' }
+    PreconditionFailed:
+      description: '`If-Match` does not match the current revision (the design was changed in the meantime).'
       content:
         application/json:
-          schema:
-            $ref: '#/components/schemas/ErrorResponse'
-
-    RateLimitError:
-      description: Rate limit exceeded
+          schema: { $ref: '#/components/schemas/Error' }
+    PreconditionRequired:
+      description: The `If-Match` header is missing.
       content:
         application/json:
-          schema:
-            $ref: '#/components/schemas/ErrorResponse'
-
-    InternalServerError:
-      description: Unexpected server error
-      content:
-        application/json:
-          schema:
-            $ref: '#/components/schemas/ErrorResponse'
-
+          schema: { $ref: '#/components/schemas/Error' }
   schemas:
-    ErrorResponse:
+    Error:
       type: object
+      required: [error]
       properties:
         error:
           type: string
-          description: Machine-readable error code
-        message:
-          type: string
-          description: Human-readable error message
-        details:
-          type: array
-          items:
-            type: object
-            properties:
-              field:
-                type: string
-              message:
-                type: string
-        timestamp:
-          type: string
-          format: date-time
-          description: When the error occurred
-      required:
-        - error
-        - message
-        - timestamp
-
+          description: Human-readable error message (always `Internal Server Error` for 5xx).
+          example: 'Project with id 3fa85f64-5717-4562-b3fc-2c963f66afa6 not found'
     PaginationInfo:
       type: object
+      required: [page, limit, total, total_pages, has_next, has_prev]
+      description: |
+        Pagination envelope of all list endpoints. The numeric fields are `u8` internally (0-255).
+        For projects (max. 255 per user), teams (max. 255 per project) and audit entries (max. 255 per team)
+        `total` can therefore never overflow, and the offset is computed in 64 bit.
       properties:
-        page:
-          type: integer
-          minimum: 1
-        limit:
-          type: integer
-          minimum: 1
-        total:
-          type: integer
-          minimum: 0
-        total_pages:
-          type: integer
-          minimum: 0
-        has_next:
-          type: boolean
-        has_prev:
-          type: boolean
-      required:
-        - page
-        - limit
-        - total
-        - total_pages
-        - has_next
-        - has_prev
-
+        page: { type: integer, minimum: 1, maximum: 255 }
+        limit: { type: integer, minimum: 1, maximum: 100 }
+        total: { type: integer, minimum: 0, maximum: 255, description: 'Total number of entries.' }
+        total_pages: { type: integer, minimum: 0, maximum: 255 }
+        has_next: { type: boolean }
+        has_prev: { type: boolean }
     Address:
       type: object
+      required: [address, latitude, longitude]
       properties:
-        address:
-          type: string
-          minLength: 1
-          maxLength: 500
-          description: Street address or location description
-        latitude:
-          type: number
-          format: double
-          minimum: -90
-          maximum: 90
-        longitude:
-          type: number
-          format: double
-          minimum: -180
-          maximum: 180
-      required:
-        - address
-        - latitude
-        - longitude
-
+        address: { type: string, minLength: 1, maxLength: 500, example: 'Marktplatz 1, 60311 Frankfurt am Main' }
+        latitude: { type: number, format: double, minimum: -90, maximum: 90, example: 50.1109 }
+        longitude: { type: number, format: double, minimum: -180, maximum: 180, example: 8.6821 }
     Point:
       type: object
+      required: [address, name, time]
+      description: Start or end point of a project.
       properties:
-        address:
-          $ref: '#/components/schemas/Address'
-        name:
-          type: string
-          minLength: 1
-          maxLength: 200
-          description: Location name
-        time:
-          type: string
-          pattern: "^([01]\\d|2[0-3]):[0-5]\\d$"
-          description: Time in HH:MM format
-      required:
-        - address
-        - name
-        - time
-
-    CookAndRunCreateRequest:
+        address: { $ref: '#/components/schemas/Address' }
+        name: { type: string, minLength: 1, maxLength: 200, example: Meeting point }
+        time: { type: string, pattern: '^([01]\d|2[0-3]):[0-5]\d$', example: '18:30', description: 'Time of day as HH:MM.' }
+    HealthCheckResult:
       type: object
+      required: [name, status]
       properties:
-        name:
-          type: string
-          minLength: 1
-          maxLength: 200
-        userId:
-          type: string
-          description: User ID from JWT (must match JWT subject)
-      required:
-        - name
-        - userId
-
-    CookAndRunMeta:
+        name: { type: string, enum: [liveness, database, auth_server] }
+        status: { type: string, enum: [UP, DOWN] }
+    HealthResponse:
       type: object
+      required: [status, checks]
       properties:
-        id:
-          type: string
-          format: uuid
-        user_id:
-          type: string
-        name:
-          type: string
-        created:
-          type: string
-          format: date-time
-        edited:
-          type: string
-          format: date-time
-        occur:
-          type: string
-          format: date-time
-      required:
-        - id
-        - user_id
-        - name
-        - created
-        - edited
-        - occur
-
-    CookAndRun:
-      type: object
-      properties:
-        id:
-          type: string
-          format: uuid
-        user_id:
-          type: string
-        name:
-          type: string
-        created:
-          type: string
-          format: date-time
-        edited:
-          type: string
-          format: date-time
-        occur:
-          type: string
-          format: date-time
-        team_list:
+        status: { type: string, enum: [UP, DOWN], description: '`UP` only if all checks are `UP`.' }
+        checks:
           type: array
-          items:
-            $ref: '#/components/schemas/Team'
-        course_list:
+          items: { $ref: '#/components/schemas/HealthCheckResult' }
+    ProjectCreate:
+      type: object
+      required: [name, userId, admin_notification_email]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 200 }
+        userId: { type: string, description: 'Must equal the `sub` of the JWT, otherwise `401`.' }
+        admin_notification_email: { type: string, format: email }
+    ProjectMetaUpdate:
+      type: object
+      required: [name, occur, admin_notification_email]
+      description: All three fields are required (no partial update, despite PATCH).
+      properties:
+        name: { type: string, minLength: 1, maxLength: 200 }
+        occur: { type: string, format: date-time, description: 'Date and time of the event.' }
+        admin_notification_email: { type: string, format: email }
+    ProjectMeta:
+      type: object
+      required: [id, user_id, name, created, edited, occur]
+      properties:
+        id: { type: string, format: uuid }
+        user_id: { type: string, description: 'Owner (Keycloak `sub`).' }
+        name: { type: string }
+        created: { type: string, format: date-time }
+        edited: { type: string, format: date-time }
+        occur: { type: string, format: date-time, description: 'Date and time of the event (default on creation is creation time + 1 week).' }
+        admin_notification_email: { type: string, format: email, nullable: true }
+    ProjectList:
+      type: object
+      required: [data, pagination]
+      properties:
+        data:
           type: array
-          items:
-            $ref: '#/components/schemas/Course'
-        start_point:
-          allOf:
-            - $ref: '#/components/schemas/Point'
-        end_point:
-          allOf:
-            - $ref: '#/components/schemas/Point'
-        share_team_config:
-          allOf:
-            - $ref: '#/components/schemas/ShareTeamConfig'
-        plan:
-          allOf:
-            - $ref: '#/components/schemas/Plan'
-        plan_config:
-          allOf:
-            - $ref: '#/components/schemas/PlanConfig'
-      required:
-        - id
-        - user_id
-        - name
-        - created
-        - edited
-        - occur
-        - team_list
-        - course_list
-
+          items: { $ref: '#/components/schemas/ProjectMeta' }
+        pagination: { $ref: '#/components/schemas/PaginationInfo' }
     Course:
       type: object
+      required: [id, name, time]
       properties:
-        id:
-          type: string
-          format: uuid
-        name:
-          type: string
-          maxLength: 200
-        time:
-          type: string
-          pattern: "^([01]\\d|2[0-3]):[0-5]\\d$"
-        has_multiple_hosts:
-          type: boolean
-      required:
-        - id
-        - name
-        - time
-        - has_multiple_hosts
-
-    TeamCreateRequest:
+        id: { type: string, format: uuid }
+        name: { type: string, example: Main course }
+        time: { type: string, pattern: '^([01]\d|2[0-3]):[0-5]\d$', example: '19:30' }
+    CourseInput:
       type: object
+      required: [name, time]
       properties:
-        name:
-          type: string
-          minLength: 1
-          maxLength: 200
-        userId:
-          type: string
-        address:
-          $ref: '#/components/schemas/Address'
-        mail:
-          type: string
-          format: email
-          maxLength: 254
-        phone:
-          type: string
-          pattern: "^[\\+]?[1-9][\\d\\s\\-\\(\\)]{7,15}"
-          maxLength: 20
-        members:
-          type: integer
-          minimum: 1
-          maximum: 100
-        diets:
-          type: string
-          maxLength: 1000
-          description: Dietary requirements and allergies
-        needs_check:
-          type: boolean
-      required:
-        - name
-        - userId
-        - address
-        - needs_check
-
-    TeamUpdateRequest:
+        name: { type: string, minLength: 1, maxLength: 200 }
+        time: { type: string, pattern: '^([01]\d|2[0-3]):[0-5]\d$', example: '19:30', description: 'Time of day as HH:MM.' }
+    CourseList:
       type: object
+      required: [data]
       properties:
-        name:
-          type: string
-          minLength: 1
-          maxLength: 200
-        address:
-          $ref: '#/components/schemas/Address'
-        mail:
-          type: string
-          format: email
-          maxLength: 254
-        phone:
-          type: string
-          pattern: "^[\\+]?[1-9][\\d\\s\\-\\(\\)]{7,15}"
-          maxLength: 20
-        members:
-          type: integer
-          minimum: 1
-          maximum: 100
-        diets:
-          type: string
-          maxLength: 1000
-        needs_check:
-          type: boolean
-
-    Team:
-      type: object
-      properties:
-        id:
-          type: string
-          format: uuid
-        created_by_user:
-          type: string
-        name:
-          type: string
-        created:
-          type: string
-          format: date-time
-        edited:
-          type: string
-          format: date-time
-        address:
-          $ref: '#/components/schemas/Address'
-        mail:
-          type: string
-          format: email
-        phone:
-          type: string
-        members:
-          type: integer
-        diets:
-          type: string
-        needs_check:
-          type: boolean
-        note_list:
+        data:
           type: array
-          items:
-            $ref: '#/components/schemas/Note'
-      required:
-        - id
-        - created_by_user
-        - name
-        - created
-        - edited
-        - address
-        - needs_check
-        - note_list
-
+          items: { $ref: '#/components/schemas/Course' }
     Note:
       type: object
+      required: [id, headline, content, created]
       properties:
-        id:
-          type: string
-          format: uuid
-        headline:
-          type: string
-          maxLength: 200
-        content:
-          type: string
-          maxLength: 5000
-        created:
-          type: string
-          format: date-time
-      required:
-        - id
-        - headline
-        - content
-        - created
-
+        id: { type: string, format: uuid }
+        headline: { type: string }
+        content: { type: string }
+        created: { type: string, format: date-time }
+    NoteCreate:
+      type: object
+      required: [headline, content]
+      properties:
+        headline: { type: string, minLength: 1, maxLength: 200 }
+        content: { type: string, minLength: 1, maxLength: 50000 }
+    NoteList:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: array
+          items: { $ref: '#/components/schemas/Note' }
     RequiredField:
       type: string
       enum: [mail, phone, members, diets]
-
-    CreateShareConfigRequest:
+      description: Team data field that must be filled in on self-service registration/editing, or that triggers a review.
+    ShareTeamConfigInput:
       type: object
-      properties:
-        invite_text:
-          type: string
-          minLength: 1
-          maxLength: 5000
-          description: Welcome message for team registration
-        needs_login:
-          type: boolean
-          description: Whether teams must create user accounts
-        default_needs_check:
-          type: boolean
-          description: Whether team registrations need manual approval
-        required_fields:
-          type: array
-          items:
-            $ref: '#/components/schemas/RequiredField'
-          description: Fields teams must fill during registration
-        max_teams:
-          type: integer
-          minimum: 1
-          maximum: 10000
-          description: Maximum number of teams that can register
-        registration_deadline:
-          type: string
-          format: date-time
-          description: Deadline for team registration
       required:
         - invite_text
-        - needs_login
+        - require_email_verification
         - default_needs_check
         - required_fields
-
-    ShareTeamConfig:
-      type: object
+        - review_trigger_fields
+        - notify_admin_on_review
+        - notify_admin_on_create
+        - notify_admin_on_cancel
+        - organizer_name
+        - organizer_email
+        - require_adult
       properties:
-        id:
+        invite_text: { type: string, minLength: 1, maxLength: 5000, description: 'Invitation text for the public registration page.' }
+        organizer_name: { type: string, minLength: 1, maxLength: 200, description: 'Who is responsible for the event. Shown to the guests (Art. 13 Abs. 1 lit. a GDPR).' }
+        organizer_email: { type: string, format: email, maxLength: 254, description: 'Contact of the organiser for the guests (questions, data protection requests).' }
+        organizer_address: { type: string, maxLength: 500, nullable: true, description: 'Optional postal address of the organiser.' }
+        require_adult: { type: boolean, description: 'Participation only for adults. A guest has to confirm it when registering (`adult_confirmed`).' }
+        default_language: { type: string, enum: [de, en], default: en, description: 'The language the registration page of the share link opens in. Optional, English if missing.' }
+        require_email_verification: { type: boolean, description: 'Teams must confirm their email address via a link.' }
+        default_needs_check: { type: boolean, description: 'Newly registered teams are marked as "review" by default.' }
+        allowed_fields:
+          type: array
+          maxItems: 4
+          items: { $ref: '#/components/schemas/RequiredField' }
+          description: |
+            What a guest may enter (a). Optional for older clients: missing means "what is required". Guests can not
+            set or change a detail that is not allowed (`400`). Name and address are always asked.
+        required_fields:
+          type: array
+          maxItems: 4
+          items: { $ref: '#/components/schemas/RequiredField' }
+          description: |
+            What a guest has to enter (b). Must be a subset of `allowed_fields`; with `require_email_verification`
+            it must contain `mail` (otherwise `400`). **`diets` can never be required** (`400`): it is health data
+            and the consent to it has to be voluntary (Art. 7 Abs. 4 GDPR).
+        max_teams: { type: integer, minimum: 1, maximum: 128, nullable: true, description: 'Maximum number of teams for participants; `null` = only the global limit of 255 applies.' }
+        registration_deadline: { type: string, format: date-time, nullable: true, description: 'Registration deadline for new teams.' }
+        edit_deadline: { type: string, format: date-time, nullable: true, description: 'Deadline until which teams may edit or cancel themselves.' }
+        review_trigger_fields:
+          type: array
+          maxItems: 4
+          items: { $ref: '#/components/schemas/RequiredField' }
+          description: Changes to these fields put a team back into "review".
+        notify_admin_on_review: { type: boolean }
+        notify_admin_on_create: { type: boolean }
+        notify_admin_on_cancel: { type: boolean }
+    ShareTeamConfig:
+      allOf:
+        - $ref: '#/components/schemas/ShareTeamConfigInput'
+        - type: object
+          required: [created]
+          properties:
+            created: { type: string, format: date-time, description: 'Time of the last save (overwritten on every POST/PATCH).' }
+    TeamStatus:
+      type: string
+      enum: [active, review, canceled]
+      description: |
+        `active` = approved, `review` = to be checked by the admin (self-registration with `default_needs_check`,
+        a change to a `review_trigger_fields` field, or set by the admin), `canceled` = canceled (no longer editable).
+    TeamUpdateStatus:
+      type: string
+      enum: [active, review]
+      description: Status values an admin may set. `canceled` is rejected with `400`.
+    TeamCreate:
+      type: object
+      required: [name, access_token, address]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 200 }
+        userId:
+          type: string
+          nullable: true
+          description: Optional. If set it must equal the `sub` of a valid JWT (otherwise `401`).
+        access_token:
           type: string
           format: uuid
-        invite_text:
-          type: string
-          maxLength: 5000
-        needs_login:
-          type: boolean
-        default_needs_check:
-          type: boolean
-        required_fields:
+          description: Secret access token of the team, generated by the client (stored as sent).
+        address: { $ref: '#/components/schemas/Address' }
+        mail: { type: string, format: email, nullable: true }
+        phone: { type: string, maxLength: 50, nullable: true }
+        members: { type: integer, format: int32, minimum: 1, maximum: 255, nullable: true }
+        diets: { type: string, maxLength: 500, nullable: true }
+        contact_name: { type: string, maxLength: 200, nullable: true, description: 'Name of the main contact person (a first name is enough). Empty: the team name is used. The mail, phone and dietary information of the team belong to this person and are stored in the table `person`.' }
+        diets_consent_version: { type: string, maxLength: 40, nullable: true, description: 'Version of the consent text the guest agreed to for the dietary information (Art. 9 Abs. 2 lit. a GDPR). **Required whenever `diets` is set** (`400` otherwise). The server stores it together with the time.' }
+        adult_confirmed: { type: boolean, default: false, description: 'The guest confirms the age condition. Required (`400`) if the share config has `require_adult`.' }
+    TeamUpdate:
+      type: object
+      required: [name, address]
+      description: Full overwrite of the master data; optional fields that are missing become `null`.
+      properties:
+        name: { type: string, minLength: 1, maxLength: 200 }
+        status:
+          allOf:
+            - $ref: '#/components/schemas/TeamUpdateStatus'
+          description: |
+            Only evaluated for admin updates (JWT): the value is taken over. If omitted or `null`, the current status
+            is kept. Ignored for participant updates (access token).
+        address: { $ref: '#/components/schemas/Address' }
+        mail: { type: string, format: email, nullable: true }
+        phone: { type: string, maxLength: 50, nullable: true }
+        members: { type: integer, format: int32, minimum: 1, maximum: 255, nullable: true }
+        diets: { type: string, maxLength: 500, nullable: true }
+        diets_consent_version: { type: string, maxLength: 40, nullable: true, description: 'Needed when a guest sets or changes `diets`; an unchanged value keeps the stored record, deleting `diets` deletes the record. Not needed for the organiser. The dietary information can always be deleted, also after `edit_deadline` (withdrawal of the consent).' }
+    Team:
+      type: object
+      required: [id, project_id, name, address, created, edited, status, access_token]
+      properties:
+        id: { type: string, format: uuid }
+        project_id: { type: string, format: uuid }
+        name: { type: string }
+        address: { $ref: '#/components/schemas/Address' }
+        mail: { type: string, nullable: true }
+        phone: { type: string, nullable: true }
+        members: { type: integer, format: int32, nullable: true }
+        diets: { type: string, nullable: true }
+        created_by_user: { type: string, nullable: true, description: '`sub` of the creating user (if given on creation).' }
+        created: { type: string, format: date-time }
+        edited: { type: string, format: date-time }
+        status: { $ref: '#/components/schemas/TeamStatus' }
+        canceled_at: { type: string, format: date-time, nullable: true }
+        cancel_reason: { type: string, nullable: true }
+        email_verified_at: { type: string, format: date-time, nullable: true }
+        last_route_hash: { type: string, nullable: true, description: 'Hash of the route that was last sent by route mail.' }
+        access_token: { type: string, description: 'Secret access token of the team (treat as confidential).' }
+    TeamMeta:
+      type: object
+      required: [id, project_id, name, mail, phone, diets, created, edited, status, email_verified]
+      description: Short form of a team for lists.
+      properties:
+        id: { type: string, format: uuid }
+        project_id: { type: string, format: uuid }
+        name: { type: string }
+        mail: { type: boolean, description: '`true` if an email address is stored (an empty string counts as well).' }
+        phone: { type: boolean }
+        members: { type: integer, format: int32, nullable: true }
+        diets: { type: boolean }
+        created_by_user: { type: string, nullable: true }
+        created: { type: string, format: date-time }
+        edited: { type: string, format: date-time }
+        status: { $ref: '#/components/schemas/TeamStatus' }
+        canceled_at: { type: string, format: date-time, nullable: true }
+        email_verified: { type: boolean }
+    TeamList:
+      type: object
+      required: [data, pagination]
+      properties:
+        data:
           type: array
-          items:
-            $ref: '#/components/schemas/RequiredField'
-        max_teams:
-          type: integer
-        registration_deadline:
-          type: string
-          format: date-time
-        created:
-          type: string
-          format: date-time
-      required:
-        - id
-        - invite_text
-        - needs_login
-        - default_needs_check
-        - required_fields
-        - created
-
-    ShareTeamConfigResponse:
-      allOf:
-        - $ref: '#/components/schemas/ShareTeamConfig'
-        - type: object
+          items: { $ref: '#/components/schemas/TeamMeta' }
+        pagination: { $ref: '#/components/schemas/PaginationInfo' }
+    AuditLogEntry:
+      type: object
+      required: [id, actor_type, action, changes, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        actor_type: { type: string, enum: [admin, participant] }
+        actor_label: { type: string, nullable: true, description: 'JWT `sub` of the actor; `null` for participants using a token.' }
+        action: { type: string, enum: [created, updated, canceled, plan_invalidated, resend_verification_mail] }
+        changes:
+          type: object
+          description: |
+            Depends on the action. `created`, `canceled`, `resend_verification_mail`: `{}`.
+            `updated`: `{"changed_fields": [[field, new_value, old_value], ...]}`.
+            **Note:** contrary to the code comment, position 1 holds the **new** and position 2 the **old** value.
+            Fields considered: `name`, `address` (debug representation), `mail`, `phone`, `members`, `diets`, `status`;
+            empty optional values appear as `–`.
           properties:
-            share_url:
-              type: string
-              format: uri
-              description: Public sharing link for team registration
-            registration_count:
-              type: integer
-              minimum: 0
-              description: Number of teams already registered
-
+            changed_fields:
+              type: array
+              items:
+                type: array
+                minItems: 3
+                maxItems: 3
+                items: { type: string }
+          example: { changed_fields: [[name, New name, Old name]] }
+        created_at: { type: string, format: date-time }
+    AuditLogList:
+      type: object
+      required: [data, pagination]
+      properties:
+        data:
+          type: array
+          items: { $ref: '#/components/schemas/AuditLogEntry' }
+        pagination: { $ref: '#/components/schemas/PaginationInfo' }
+    Hosting:
+      type: object
+      required: [name, host, guest_list]
+      properties:
+        name: { type: string, format: uuid, description: 'Id of the **course** that is hosted.' }
+        host: { type: string, format: uuid, description: 'Id of the hosting **team**.' }
+        guest_list:
+          type: array
+          minItems: 1
+          maxItems: 5
+          items: { type: string, format: uuid }
+          description: Ids of the guest teams (1-5 entries, enforced on `PATCH /plan`).
     Plan:
       type: object
+      required: [hosting_list]
       properties:
-        id:
-          type: string
-          format: uuid
-        created:
-          type: string
-          format: date-time
-        edited:
+        hosting_list:
+          type: array
+          items: { $ref: '#/components/schemas/Hosting' }
+        stale_since:
           type: string
           format: date-time
-      description: Generated event plan with team assignments and routes
-
-    PlanConfig:
+          description: Only present if the plan is stale. Time of the first change since the last save/confirmation.
+    PlanUpdate:
       type: object
+      required: [hosting_list]
       properties:
-        id:
-          type: string
-          format: uuid
-        created:
-          type: string
-          format: date-time
-        edited:
-          type: string
-          format: date-time
-      description: Configuration for plan generation algorithm
-
-tags:
-  - name: Cook and Run
-    description: Core project management for cook and run events
-  - name: Courses
-    description: Manage courses within events
-  - name: Teams
-    description: Team registration and management
-  - name: Team Notes
-    description: Notes and comments for teams
-  - name: Team Sharing
-    description: Public team registration and sharing
-  - name: Locations
-    description: Start and end point management
-  - name: Event Planning
-    description: Event planning and plan generation
+        hosting_list:
+          type: array
+          items: { $ref: '#/components/schemas/Hosting' }
+    DesignHexColor:
+      type: string
+      maxLength: 40
+      description: |
+        Strictly parsed CSS color: `#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`, `rgb(r, g, b)` (0-255),
+        `rgba(r, g, b, a)` (a 0-1) or `transparent`. Nothing else (no names, no functions such as `url(`, `var(`,
+        `calc(`), no characters that could leave a CSS declaration.
+      example: '#5B3F2E'
+    DesignText:
+      type: object
+      required: [type, text, font, size, color, bold, italic, uppercase, align, valign, line_height, letter_spacing, missing, icon_tint, shrink, block_gap]
+      additionalProperties: false
+      properties:
+        type: { type: string, enum: [text] }
+        text: { type: string, maxLength: 2000, description: 'Opaque plain text (placeholders and mini markup are handled by the client only). No control characters except `\n`, no bidi controls.' }
+        font: { type: string, enum: [inter, archivo_black, bebas, playfair, pacifico, chewy, gluten] }
+        size: { type: number, minimum: 0.5, maximum: 60 }
+        color: { $ref: '#/components/schemas/DesignHexColor' }
+        bold: { type: boolean }
+        italic: { type: boolean }
+        uppercase: { type: boolean }
+        align: { type: string, enum: [left, center, right] }
+        valign: { type: string, enum: [top, middle, bottom] }
+        line_height: { type: number, minimum: 0.7, maximum: 3 }
+        letter_spacing: { type: number, minimum: -10, maximum: 50 }
+        missing:
+          description: '`"hide"`, `"empty"` or `{"text": "<up to 40 characters>"}`.'
+          oneOf:
+            - { type: string, enum: [hide, empty] }
+            - type: object
+              required: [text]
+              additionalProperties: false
+              properties:
+                text: { type: string, maxLength: 40 }
+        icon_tint: { type: string, enum: [orange, dark, light] }
+        shrink: { type: boolean }
+        block_gap: { type: number, minimum: 0, maximum: 5 }
+    DesignImageElement:
+      type: object
+      required: [type, image, fit, radius]
+      additionalProperties: false
+      properties:
+        type: { type: string, enum: [image] }
+        image: { type: string, format: uuid, description: Id of an entry of `images`. }
+        fit: { type: string, enum: [cover, contain] }
+        radius: { type: number, minimum: 0, maximum: 50 }
+    DesignShape:
+      type: object
+      required: [type, fill, radius, border_color, border_width]
+      additionalProperties: false
+      properties:
+        type: { type: string, enum: [shape] }
+        fill: { $ref: '#/components/schemas/DesignHexColor' }
+        radius: { type: number, minimum: 0, maximum: 50 }
+        border_color: { $ref: '#/components/schemas/DesignHexColor' }
+        border_width: { type: number, minimum: 0, maximum: 20 }
+    DesignElement:
+      type: object
+      required: [id, name, x, y, w, h, rotation, opacity, visible, kind]
+      additionalProperties: false
+      properties:
+        id: { type: string, format: uuid, description: Unique within the design. }
+        name: { type: string, maxLength: 60 }
+        x: { type: number, minimum: -100, maximum: 200 }
+        y: { type: number, minimum: -100, maximum: 200 }
+        w: { type: number, minimum: 0.1, maximum: 300 }
+        h: { type: number, minimum: 0.1, maximum: 300 }
+        rotation: { type: number, minimum: -360, maximum: 360 }
+        opacity: { type: number, minimum: 0, maximum: 1 }
+        visible: { type: boolean }
+        show_if: { type: string, nullable: true, pattern: '^[a-z0-9_]{1,40}$' }
+        kind:
+          oneOf:
+            - $ref: '#/components/schemas/DesignText'
+            - $ref: '#/components/schemas/DesignImageElement'
+            - $ref: '#/components/schemas/DesignShape'
+          discriminator: { propertyName: type }
+    DesignImageSource:
+      oneOf:
+        - type: object
+          required: [type, key]
+          additionalProperties: false
+          properties:
+            type: { type: string, enum: [builtin] }
+            key:
+              type: string
+              description: Key of a graphic bundled with the client (allowlist, never resolved by the server).
+              enum: [pot, spatula, carrot, cake, leaf, herb, cocktail, pizza, wine_glass, spaghetti, chef_hat, fork_spoon, sparkle, burst_left, burst_right, squiggle_arrow, icon_person, icon_mail, icon_phone, icon_pin, icon_warning, icon_person_dark, icon_mail_dark, icon_phone_dark, icon_pin_dark, icon_warning_dark, icon_person_light, icon_mail_light, icon_phone_light, icon_pin_light, icon_warning_light]
+        - type: object
+          required: [type]
+          additionalProperties: false
+          properties:
+            type: { type: string, enum: [upload] }
+      discriminator: { propertyName: type }
+    DesignImageEntry:
+      type: object
+      required: [id, name, source]
+      additionalProperties: false
+      description: |
+        For `upload` the `id` is an uploaded image of **this project**. In responses the server adds the read-only
+        fields; they are accepted and ignored when sent back.
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string, maxLength: 60, description: Display text only, never used as a path. }
+        source: { $ref: '#/components/schemas/DesignImageSource' }
+        content_type: { type: string, enum: [image/png, image/jpeg], readOnly: true }
+        width: { type: integer, readOnly: true }
+        height: { type: integer, readOnly: true }
+        bytes: { type: integer, readOnly: true }
+        sha256: { type: string, readOnly: true }
+    Design:
+      type: object
+      required: [version, name, ratio, background_color, elements, images]
+      additionalProperties: false
+      description: |
+        Schedule design. Unknown fields, duplicate keys and numbers that are not finite are rejected (`422`).
+        Coordinates are percentages of the sheet; `ratio` = height / width. At most 60 elements, 60 image entries
+        (12 uploads).
+      properties:
+        version: { type: integer, enum: [1] }
+        name: { type: string, minLength: 1, maxLength: 60 }
+        ratio: { type: number, minimum: 0.3, maximum: 3 }
+        background_color: { $ref: '#/components/schemas/DesignHexColor' }
+        background_image: { type: string, format: uuid, nullable: true, description: Must be an entry of `images`. }
+        elements:
+          type: array
+          maxItems: 60
+          items: { $ref: '#/components/schemas/DesignElement' }
+        images:
+          type: array
+          maxItems: 60
+          items: { $ref: '#/components/schemas/DesignImageEntry' }
+    DesignSummary:
+      type: object
+      required: [id, name, ratio, revision, updated_at, approx_bytes]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        ratio: { type: number }
+        revision: { type: integer, format: int64 }
+        updated_at: { type: string, format: date-time }
+        approx_bytes: { type: integer }
+    DesignList:
+      type: object
+      required: [active, data]
+      properties:
+        active: { type: string, format: uuid, nullable: true }
+        data:
+          type: array
+          items: { $ref: '#/components/schemas/DesignSummary' }
+    ActiveDesignRequest:
+      type: object
+      required: [design_id]
+      additionalProperties: false
+      properties:
+        design_id: { type: string, format: uuid, nullable: true }
+    DesignImageMeta:
+      type: object
+      required: [id, content_type, width, height, bytes, sha256]
+      properties:
+        id: { type: string, format: uuid }
+        content_type: { type: string, enum: [image/png, image/jpeg] }
+        width: { type: integer }
+        height: { type: integer }
+        bytes: { type: integer, description: Size of the stored, re-encoded image. }
+        sha256: { type: string, description: Hex SHA-256 of the stored, re-encoded bytes. }
+    RouteMailTrigger:
+      type: object
+      required: [sent_to_team_ids]
+      properties:
+        sent_to_team_ids:
+          type: array
+          minItems: 1
+          maxItems: 128
+          description: Team ids of the project. Duplicate ids result in `400`.
+          items: { type: string, format: uuid }
+    Person:
+      type: object
+      required: [id, is_primary, name, has_diets, consented, created, edited]
+      properties:
+        id: { type: string, format: uuid }
+        is_primary: { type: boolean, description: 'The main contact of the team (registered it). Exactly one per team.' }
+        name: { type: string }
+        mail: { type: string, nullable: true }
+        phone: { type: string, nullable: true }
+        diets: { type: string, nullable: true, description: 'Only for the organiser, the person itself and the main contact for its own record. Never for the main contact looking at a member.' }
+        has_diets: { type: boolean, description: 'The person has dietary information (also when this caller does not see it).' }
+        diets_consent_at: { type: string, format: date-time, nullable: true }
+        consented: { type: boolean }
+        access_token: { type: string, nullable: true, description: "A member's own key, for the organiser and the main contact to pass the link on. Not echoed to the member itself, and not set for the main contact." }
+        created: { type: string, format: date-time }
+        edited: { type: string, format: date-time }
+    PlanContact:
+      type: object
+      required: [name, phone]
+      description: A way to reach a team. A team shows at most **two**, the main contact first, so that somebody picks up when one is busy cooking.
+      properties:
+        name: { type: string, description: 'Name of the person (a first name is enough).' }
+        phone: { type: string }
+    PlanDietNote:
+      type: object
+      required: [person, text]
+      description: Dietary information of one person. Only what that person consented to pass on (the consent is stored with the entry). Entries typed in by the organiser (no consent record) are not part of the plan.
+      properties:
+        person: { type: string }
+        text: { type: string }
+    TeamPlanHost:
+      type: object
+      required: [name, address, contacts, diet_notes]
+      properties:
+        name: { type: string }
+        address: { $ref: '#/components/schemas/Address' }
+        contacts:
+          type: array
+          maxItems: 2
+          items: { $ref: '#/components/schemas/PlanContact' }
+        members: { type: integer, nullable: true }
+        diet_notes:
+          type: array
+          items: { $ref: '#/components/schemas/PlanDietNote' }
+    TeamPlanGuest:
+      type: object
+      required: [name, contacts, diet_notes]
+      properties:
+        name: { type: string }
+        contacts:
+          type: array
+          maxItems: 2
+          items: { $ref: '#/components/schemas/PlanContact' }
+        members: { type: integer, nullable: true }
+        diet_notes:
+          type: array
+          items: { $ref: '#/components/schemas/PlanDietNote' }
+    TeamPlanVisitHost:
+      type: object
+      required: [name, address, contacts]
+      properties:
+        name: { type: string }
+        address: { $ref: '#/components/schemas/Address' }
+        contacts:
+          type: array
+          maxItems: 2
+          items: { $ref: '#/components/schemas/PlanContact' }
+    TeamPlanVisitation:
+      type: array
+      minItems: 2
+      maxItems: 2
+      description: Tuple `[course, host]` (a Rust tuple, hence serialized as an array).
+      items:
+        oneOf:
+          - $ref: '#/components/schemas/Course'
+          - $ref: '#/components/schemas/TeamPlanVisitHost'
+    TeamPlan:
+      type: object
+      required: [host, host_guest, visitations]
+      properties:
+        host: { $ref: '#/components/schemas/TeamPlanHost' }
+        host_guest:
+          type: array
+          items: { $ref: '#/components/schemas/TeamPlanGuest' }
+        visitations:
+          type: array
+          items: { $ref: '#/components/schemas/TeamPlanVisitation' }

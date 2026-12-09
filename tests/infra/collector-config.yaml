@@ -1,0 +1,52 @@
+# OpenTelemetry collector: the single place that knows the observability
+# backends. The service only speaks OTLP to this collector (see
+# docs/OBSERVABILITY.md).
+#
+#   traces  -> Tempo
+#   logs    -> Loki
+#   metrics -> Prometheus (scrapes the exporter on :8889)
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+      http:
+        endpoint: 0.0.0.0:4318
+
+processors:
+  # Protects the collector itself. Production: size to the pod limit.
+  memory_limiter:
+    check_interval: 1s
+    limit_percentage: 80
+    spike_limit_percentage: 25
+  batch: {}
+
+exporters:
+  debug:
+    verbosity: basic
+  otlp/tempo:
+    endpoint: tempo:4317
+    tls:
+      insecure: true
+  otlphttp/loki:
+    endpoint: http://loki:3100/otlp
+  prometheus:
+    endpoint: 0.0.0.0:8889
+    # service.name, service.version, deployment.environment.name as labels
+    resource_constant_labels:
+      included: [service.name, service.version, deployment.environment.name]
+
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [debug, otlp/tempo]
+    logs:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [debug, otlphttp/loki]
+    metrics:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [prometheus]
