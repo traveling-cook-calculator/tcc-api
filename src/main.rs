@@ -249,6 +249,7 @@ async fn main() {
     telemetry::metrics::register_pool_gauges(database.pool.clone());
 
     application::team::configure_invitation_limit(config.invitations_per_address_per_hour);
+    application::project::configure_project_limit(config.max_projects_per_user);
 
     let strict_limit = rate_limit::limit_config(
         config.rate_limit_sensitive_per_minute,

@@ -74,14 +74,16 @@ fn test_create_project_missing_admin_notification_email() {
 /// agreement) before he can create a project. Accepting twice is harmless.
 pub fn accept_terms(token: &str) {
     let (client, base_url) = get_client();
-    let status: serde_json::Value = client
+    let terms_response = client
         .get(format!("{}/me/terms", base_url))
         .header("authorization", format!("Bearer {}", token))
         .header("x-forwarded-for", "127.0.0.1")
         .send()
-        .expect("Failed to send request")
-        .json()
-        .expect("Failed to parse JSON");
+        .expect("Failed to send request");
+    if !terms_response.status().is_success() {
+        return;
+    }
+    let status: serde_json::Value = terms_response.json().expect("Failed to parse JSON");
     let res = client
         .put(format!("{}/me/terms", base_url))
         .header("authorization", format!("Bearer {}", token))

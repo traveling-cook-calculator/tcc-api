@@ -24,7 +24,7 @@ pub fn setup() -> TestData {
 
         let (token, _) = get_user_1();
         let mut course_list = Vec::new();
-        for _ in 0..8 {
+        for _ in 0..3 {
             let course_id = Uuid::new_v4();
             create_course(&project_id, &course_id, &token);
             course_list.push(course_id);

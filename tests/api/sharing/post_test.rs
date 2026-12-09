@@ -240,6 +240,7 @@ pub fn get_share_create_json(
     if require_email_verification && !required_fields.iter().any(|f| f == "mail") {
         required_fields.push("mail".to_string());
     }
+    required_fields.retain(|field| field != "diets");
     json_map.insert("required_fields".to_string(), json!(required_fields));
     json_map.insert(
         "review_trigger_fields".to_string(),

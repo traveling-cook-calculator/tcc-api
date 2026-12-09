@@ -5,7 +5,10 @@ use uuid::Uuid;
 
 use crate::{
     auth::{get_user_1, get_user_2},
-    create_project, get_client,
+    create_project,
+    design::{activate, create_design_ok, sample_design},
+    get_client,
+    sharing::post_test::create_share_config_default,
     team::post_test::create_team,
 };
 
@@ -311,6 +314,10 @@ pub fn setup_plan() -> PlanFixture {
         "plan should not be stale after saving, got: {:#?}",
         plan.get("stale_since")
     );
+
+    create_share_config_default(&project_id, &token, false, false, &vec![], &None, &None);
+    let design = create_design_ok(&project_id, &token, &sample_design());
+    activate(&project_id, &design, &token);
 
     PlanFixture {
         project_id,

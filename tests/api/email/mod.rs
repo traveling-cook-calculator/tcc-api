@@ -73,6 +73,8 @@ pub fn create_self_service_team_with_mail(project_id: &Uuid, mail: &str) -> Uuid
         "phone": "+49 12345",
         "diets": "No special diets",
         "access_token": Uuid::new_v4().to_string(),
+        "diets_consent_version": "2026-11-27",
+        "adult_confirmed": true,
     });
     let (client, base_url) = get_client();
     let res = client

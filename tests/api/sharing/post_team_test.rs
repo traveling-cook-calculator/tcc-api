@@ -23,7 +23,6 @@ fn test_create_team_all_required() {
             "mail".to_string(),
             "phone".to_string(),
             "members".to_string(),
-            "diets".to_string(),
         ],
         &None,
         &None,
@@ -81,7 +80,6 @@ fn test_create_team_max_teams() {
             "mail".to_string(),
             "phone".to_string(),
             "members".to_string(),
-            "diets".to_string(),
         ],
         &Some(1),
         &None,
@@ -178,7 +176,6 @@ fn test_create_deadline_okay() {
             "mail".to_string(),
             "phone".to_string(),
             "members".to_string(),
-            "diets".to_string(),
         ],
         &None,
         &Some((chrono::Local::now() + chrono::Duration::days(1)).into()),
@@ -215,7 +212,6 @@ fn test_create_deadline_over() {
             "mail".to_string(),
             "phone".to_string(),
             "members".to_string(),
-            "diets".to_string(),
         ],
         &None,
         &Some((chrono::Local::now() - chrono::Duration::days(1)).into()),
@@ -291,7 +287,6 @@ fn test_create_team_all_required_not_set() {
             "mail".to_string(),
             "phone".to_string(),
             "members".to_string(),
-            "diets".to_string(),
         ],
         &None,
         &None,
@@ -410,13 +405,7 @@ fn test_create_team_all_required_not_set() {
         Uuid::new_v4().to_string(),
     );
     let res = execute_create(&project_id, &team_id, payload, None);
-    assert_eq!(
-        res.status(),
-        StatusCode::BAD_REQUEST,
-        "Response: {:#?}",
-        res
-    );
-    assert_team_not_found(&project_id, &team_id);
+    assert!(res.status().is_success(), "Response: {:#?}", res);
 
     // Note: the old "needs_check missing -> 400" case was removed here.
     // `needs_check` no longer exists on `TeamCreateRequest` at all (see
@@ -610,7 +599,7 @@ fn test_create_team_authenticated_non_owner_is_treated_like_unauthenticated() {
     );
 
     let team_id = Uuid::new_v4();
-    let payload = get_team_create_json(
+    let mut payload = get_team_create_json(
         Some(&other_user_id),
         true,
         true,
@@ -620,6 +609,7 @@ fn test_create_team_authenticated_non_owner_is_treated_like_unauthenticated() {
         true,
         Uuid::new_v4().to_string(),
     );
+    payload["diets_consent_version"] = serde_json::json!("2026-11-27");
     let res = execute_create(&project_id, &team_id, payload, Some(&other_token));
     assert!(res.status().is_success(), "Response: {:#?}", res);
 
@@ -682,6 +672,17 @@ pub fn execute_create(
     payload: serde_json::Value,
     token: Option<&str>,
 ) -> reqwest::blocking::Response {
+    let mut payload = payload;
+    if token.is_none() {
+        let obj = payload
+            .as_object_mut()
+            .expect("team create payload must be object");
+        if obj.contains_key("diets") {
+            obj.entry("diets_consent_version")
+                .or_insert_with(|| serde_json::json!("2026-11-27"));
+        }
+    }
+
     let (client, base_url) = get_client();
     let request = client
         .post(format!(

@@ -29,7 +29,7 @@ fn test_get_public_share_config_without_auth() {
     assert_eq!(json["require_email_verification"], true);
     assert_eq!(
         json["required_fields"],
-        serde_json::json!(["mail", "phone", "members", "diets"])
+        serde_json::json!(["mail", "phone", "members"])
     );
     assert_eq!(json["max_teams"], 5);
     assert_eq!(

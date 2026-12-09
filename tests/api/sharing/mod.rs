@@ -23,7 +23,6 @@ pub fn setup() -> Uuid {
             "mail".to_string(),
             "phone".to_string(),
             "members".to_string(),
-            "diets".to_string(),
         ],
         &Some(5),
         &Some(
@@ -45,7 +44,6 @@ pub fn get_share_config(project_id: &Uuid, token: &str) {
             "mail".to_string(),
             "phone".to_string(),
             "members".to_string(),
-            "diets".to_string(),
         ],
         &Some(5),
         &Some("2015-09-05T23:56:00Z"),

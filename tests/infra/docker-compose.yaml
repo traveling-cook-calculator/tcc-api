@@ -52,7 +52,7 @@ services:
       KC_HEALTH_ENABLED: "true"
       KC_LOG_LEVEL: INFO
       TEST_USER_PASSWORD: ${TEST_USER_PASSWORD:-ChangeMe123!}
-      KC_HOSTNAME: http://auth.localhost
+      KC_HOSTNAME: http://localhost:8081
     ports:
       - "8081:8080"
       - "9000:9000"

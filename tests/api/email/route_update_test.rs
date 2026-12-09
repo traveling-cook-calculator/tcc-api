@@ -1,6 +1,7 @@
 use crate::{
     auth::get_user_1,
     create_project,
+    design::{activate, create_design_ok, sample_design},
     email::{
         create_self_service_team_with_mail, message_body, unique_test_email, wait_for_message_to,
     },
@@ -27,7 +28,11 @@ fn patch_plan_referencing(
     assert!(res.status().is_success(), "Response: {:#?}", res);
 }
 
-fn send_route_mails(project_id: &uuid::Uuid, token: &str) -> reqwest::blocking::Response {
+fn send_route_mails(
+    project_id: &uuid::Uuid,
+    token: &str,
+    team_ids: &[uuid::Uuid],
+) -> reqwest::blocking::Response {
     let (client, base_url) = get_client();
     client
         .post(format!(
@@ -36,6 +41,9 @@ fn send_route_mails(project_id: &uuid::Uuid, token: &str) -> reqwest::blocking::
         ))
         .header("authorization", format!("Bearer {}", token))
         .header("x-forwarded-for", "127.0.0.1")
+        .json(&serde_json::json!({
+            "sent_to_team_ids": team_ids
+        }))
         .send()
         .expect("Failed to send request")
 }
@@ -65,8 +73,13 @@ fn test_route_update_email_sent_to_host_and_guest() {
 
     patch_plan_referencing(&project_id, &admin_token, &host_id, &guest_id);
 
-    let res = send_route_mails(&project_id, &admin_token);
-    assert!(res.status().is_success(), "Response: {:#?}", res);
+    let design = create_design_ok(&project_id, &admin_token, &sample_design());
+    activate(&project_id, &design, &admin_token);
+
+    let res = send_route_mails(&project_id, &admin_token, &[host_id, guest_id]);
+    let success = res.status().is_success();
+    let body = res.text().unwrap_or_default();
+    assert!(success, "Response body={body}");
 
     for mail in [&host_mail, &guest_mail] {
         let message = wait_for_message_to(mail, 15);

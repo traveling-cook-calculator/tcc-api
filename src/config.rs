@@ -23,7 +23,7 @@ const DEFAULT_ADDR: &str = "0.0.0.0:3000";
 const DEFAULT_ALLOW_ORIGIN: &str = "http://localhost:8080";
 const DEFAULT_AUTH_DOMAIN: &str = "http://localhost:8081";
 const DEFAULT_AUTH_REALM: &str = "tcc-realm";
-const DEFAULT_AUTH_AUDIENCE: &str = "http://localhost:3000/api";
+const DEFAULT_AUTH_AUDIENCE: &str = "http://api.localhost";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Environment {
@@ -113,6 +113,8 @@ pub struct Config {
     pub mail: Option<MailConfig>,
     /// Messages for the log (the logger does not exist yet when they arise).
     pub warnings: Vec<String>,
+    /// Maximum number of projects a user can create
+    pub max_projects_per_user: u32,
 }
 
 // Never print secrets (the database URL contains the password).
@@ -525,6 +527,7 @@ impl Config {
             retention,
             mail,
             warnings: r.warnings,
+            max_projects_per_user: if rate_limit_disabled { u32::MAX } else { 255 },
         })
     }
 }

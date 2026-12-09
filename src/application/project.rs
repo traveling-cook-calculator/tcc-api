@@ -41,14 +41,19 @@ impl ProjectMeta {
     }
 }
 
-/// Maximum number of projects a single user may own. Keeping this at `u8::MAX`
-/// guarantees that the `u8` counters used for pagination can never overflow.
-pub const MAX_PROJECTS_PER_USER: u8 = u8::MAX;
+/// Default project quota configured at startup.
+const DEFAULT_PROJECT_QUOTA: u32 = 255;
+static MAX_PROJECTS_PER_USER_CONFIGURED: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(DEFAULT_PROJECT_QUOTA);
+
+pub fn configure_project_limit(max_projects: u32) {
+    MAX_PROJECTS_PER_USER_CONFIGURED.store(max_projects, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// Creates a project.
 ///
-/// Fails with `ProjectLimitReached` (400) if the user already owns
-/// `MAX_PROJECTS_PER_USER` projects and with `ProjectAlreadyExists` (409) if a
+/// Fails with `ProjectLimitReached` (400) if the configured project limit is reached
+/// and with `ProjectAlreadyExists` (409) if a
 /// project with the same id already exists.
 pub async fn create_project(db: &mut Database, data: ProjectMeta) -> Result<(), AppError> {
     let mut tx = db.pool.begin().await?;
@@ -75,8 +80,12 @@ pub async fn create_project(db: &mut Database, data: ProjectMeta) -> Result<(), 
     let project_count = ProjectRepository
         .count_by_user(&mut *tx, &data.user_id)
         .await?;
-    if project_count >= MAX_PROJECTS_PER_USER {
-        return Err(AppError::project_limit_reached(MAX_PROJECTS_PER_USER));
+    let max_projects_per_user =
+        MAX_PROJECTS_PER_USER_CONFIGURED.load(std::sync::atomic::Ordering::Relaxed);
+    if u32::from(project_count) >= max_projects_per_user {
+        return Err(AppError::project_limit_reached(
+            max_projects_per_user.min(DEFAULT_PROJECT_QUOTA) as u8,
+        ));
     }
 
     ProjectRepository.insert(&mut *tx, &data).await?;

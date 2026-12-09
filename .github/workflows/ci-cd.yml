@@ -278,6 +278,8 @@ jobs:
           EMAIL_WORKER_BATCH_SIZE: "50"
           EMAIL_WORKER_LEASE_SECONDS: "30"
           EMAIL_WORKER_MAX_ATTEMPTS: "5"
+          AUTH_DOMAIN: "http://localhost:8081"
+          AUTH_AUDIENCE: "http://api.localhost"
         run: |
           set -euo pipefail
           chmod +x "artifacts/${BINARY_NAME}"
