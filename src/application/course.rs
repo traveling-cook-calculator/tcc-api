@@ -9,6 +9,10 @@ use crate::{
     },
 };
 
+/// A Cook & Run has exactly three courses (starter, main course, dessert). The plan calculation
+/// is built for three, so a project can never have more.
+pub const MAX_COURSES_PER_PROJECT: i64 = 3;
+
 pub(crate) async fn get_list(
     db: &Database,
     project_id: &Uuid,
@@ -62,7 +66,7 @@ pub async fn create(db: &mut Database, user_id: &str, data: &Course) -> Result<(
         .lock_for_owner(&mut *tx, &data.project_id, user_id)
         .await?;
     let count = CourseRepository.count(&mut *tx, &data.project_id).await?;
-    if count > 8 {
+    if count >= MAX_COURSES_PER_PROJECT {
         return Err(AppError::course_limit_reached(data.project_id));
     }
 

@@ -20,7 +20,15 @@ use crate::{
 fn register_with_mail() -> (Uuid, Uuid, String, String, String) {
     let project_id = create_project();
     let (admin_token, _) = get_user_1();
-    create_share_config_default(&project_id, &admin_token, false, false, &vec![], &None, &None);
+    create_share_config_default(
+        &project_id,
+        &admin_token,
+        false,
+        false,
+        &vec![],
+        &None,
+        &None,
+    );
     let mail = unique_test_email("verify");
     let team_id = create_self_service_team_with_mail(&project_id, &mail);
     let body = message_body(&wait_for_message_to(&mail, 15));
@@ -52,7 +60,12 @@ fn test_verify_with_the_secret_of_the_mail() {
 fn test_the_token_alone_cannot_verify() {
     let (project_id, team_id, token, _, _) = register_with_mail();
 
-    let res = execute_verify(&project_id, &team_id, Some(&token), &Uuid::new_v4().to_string());
+    let res = execute_verify(
+        &project_id,
+        &team_id,
+        Some(&token),
+        &Uuid::new_v4().to_string(),
+    );
     assert_eq!(res.status(), StatusCode::FORBIDDEN, "Response: {:#?}", res);
     assert!(!verified(&project_id, &team_id));
 }
@@ -93,7 +106,12 @@ fn test_verify_team_requires_access_token() {
     let (project_id, team_id, _) = create_self_service_team(false);
 
     let res = execute_verify(&project_id, &team_id, None, "x");
-    assert_eq!(res.status(), StatusCode::BAD_REQUEST, "Response: {:#?}", res);
+    assert_eq!(
+        res.status(),
+        StatusCode::BAD_REQUEST,
+        "Response: {:#?}",
+        res
+    );
 }
 
 #[test]

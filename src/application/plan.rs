@@ -11,7 +11,10 @@ use crate::{
     error::AppError,
     infrastructure::{
         Database,
-        db::{CourseRepository, design::DesignRepository, plan::PlanRepository, team::TeamRepository},
+        db::{
+            CourseRepository, design::DesignRepository, plan::PlanRepository,
+            sharing::ShareRepository, team::TeamRepository,
+        },
     },
 };
 
@@ -82,6 +85,15 @@ pub async fn get_team_plan_by_id(
         // A canceled team gets no data any more, only this information.
         if team.status == TeamStatus::Canceled {
             return Err(AppError::team_canceled_no_data());
+        }
+        // A registration that has not been admitted yet must not read other teams' addresses and
+        // phone numbers: a team in review, or one whose mail address is not confirmed although
+        // the organiser requires that. (Art. 5 Abs. 1 lit. c, Art. 25, Art. 32 GDPR)
+        let share = ShareRepository.select(&mut *tx, project_id).await?;
+        if team.status == TeamStatus::Review
+            || (share.require_email_verification && team.email_verified_at.is_none())
+        {
+            return Err(AppError::team_not_released());
         }
         // Teams see their plan only once the organiser has chosen the design it is shown in.
         // (The organiser's own preview, the JWT branch above, is not held back.)

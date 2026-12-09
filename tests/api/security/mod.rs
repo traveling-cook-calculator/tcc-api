@@ -128,3 +128,89 @@ fn a_garbage_token_is_rejected_everywhere_it_is_evaluated() {
         assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "{path}");
     }
 }
+
+/// `fill`, with the ids of a real project and team where the path asks for them.
+fn fill_for(path: &str, project_id: &Uuid, team_id: &Uuid) -> String {
+    fill(
+        &path
+            .replace("{project_id}", &project_id.to_string())
+            .replace("{team_id}", &team_id.to_string()),
+    )
+}
+
+#[test]
+fn the_secret_of_a_team_opens_no_bearer_only_operation() {
+    // A guest holds the secret of the team link. It is accepted by the routes that name it in
+    // the OpenAPI document (`security:`), and by nothing else: not for the project of the team,
+    // not for the team itself where only the organizer may act.
+    let (project_id, team_id, access_token) =
+        crate::team::self_service::create_self_service_team(false);
+    let (client, base_url) = get_client();
+    let mut failures = Vec::new();
+    for (path, method) in bearer_only_operations() {
+        let method = Method::from_bytes(method.to_uppercase().as_bytes()).unwrap();
+        let url = format!("{}{}", base_url, fill_for(&path, &project_id, &team_id));
+        let res = client
+            .request(method.clone(), &url)
+            .header("x-access-token", &access_token)
+            .header("x-forwarded-for", "127.0.0.1")
+            .send()
+            .expect("Failed to send request");
+        if res.status() != StatusCode::UNAUTHORIZED {
+            failures.push(format!("{method} {path} -> {}", res.status()));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "operations that accepted (or did not refuse with 401) the secret of a team:\n{}",
+        failures.join("\n")
+    );
+}
+
+#[test]
+fn the_secret_of_a_team_changes_nothing_about_its_project() {
+    let (project_id, team_id, access_token) =
+        crate::team::self_service::create_self_service_team(false);
+    let (client, base_url) = get_client();
+
+    // Reading the organizer's view of the project with the guest's secret ...
+    for suffix in [
+        "teams",
+        "metadata",
+        "courses",
+        "end_point",
+        "plan",
+        "share_team_config",
+        "designs",
+    ] {
+        let res = client
+            .get(format!("{base_url}/project/{project_id}/{suffix}"))
+            .header("x-access-token", &access_token)
+            .header("x-forwarded-for", "127.0.0.1")
+            .send()
+            .expect("Failed to send request");
+        assert_eq!(
+            res.status(),
+            StatusCode::UNAUTHORIZED,
+            "GET /project/…/{suffix}"
+        );
+    }
+    // ... and deleting the team or the project.
+    for url in [
+        format!("{base_url}/project/{project_id}/team/{team_id}"),
+        format!("{base_url}/project/{project_id}"),
+    ] {
+        let res = client
+            .delete(&url)
+            .header("x-access-token", &access_token)
+            .header("x-forwarded-for", "127.0.0.1")
+            .send()
+            .expect("Failed to send request");
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED, "DELETE {url}");
+    }
+    // Nothing happened to the team.
+    assert_eq!(
+        crate::team::get_team(&project_id, &team_id)["name"],
+        "TestTeam"
+    );
+}

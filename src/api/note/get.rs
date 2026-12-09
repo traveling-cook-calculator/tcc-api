@@ -1,7 +1,7 @@
 use axum::{
+    Extension,
     extract::{Path, State},
     response::{IntoResponse, Json, Response},
-    Extension,
 };
 use chrono::{DateTime, Utc};
 use reqwest::StatusCode;

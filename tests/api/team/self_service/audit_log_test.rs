@@ -72,7 +72,7 @@ fn test_audit_log_contains_creation_entry() {
         created_at
     );
 }
- 
+
 #[test]
 fn test_audit_log_contains_update_entry_with_diff() {
     let project_id = crate::create_project();
@@ -127,9 +127,7 @@ fn test_audit_log_contains_update_entry_with_diff() {
         .iter()
         .filter_map(|c| c.as_array())
         .find(|c| c.first().and_then(|v| v.as_str()) == Some("mail"))
-        .unwrap_or_else(|| {
-            panic!("No 'mail' entry in changed_fields: {:#?}", changed_fields)
-        });
+        .unwrap_or_else(|| panic!("No 'mail' entry in changed_fields: {:#?}", changed_fields));
 
     assert_eq!(
         mail_change.len(),

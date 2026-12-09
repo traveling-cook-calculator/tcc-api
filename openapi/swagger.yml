@@ -60,7 +60,7 @@ info:
     * At most **255 projects per user** (`POST /project/{project_id}` -> `400` beyond that).
     * At most **255 teams per project**, canceled teams included (`POST .../team/{team_id}` -> `400`).
       A smaller `max_teams` in the share configuration applies additionally to participants.
-    * At most **9 courses per project**.
+    * At most **3 courses per project** (a Cook & Run has exactly three).
     * At most **255 audit log entries per team**. Every update, cancellation and resend of the verification mail
       writes an entry; once the log is full these operations are rejected with `409`
       (`Audit log of team ... is full (255 entries); the team can no longer be modified`).
@@ -100,10 +100,12 @@ servers:
   - url: http://localhost:3000
     description: Local development (default `ADDR=0.0.0.0:3000`)
 tags:
+  - name: Person
+    description: The persons of a team (main contact and members with their own key and their own consent)
   - name: Health
     description: Liveness/readiness probes (no authentication)
   - name: Project
-    description: Projects including start and end point
+    description: Projects including the end point
   - name: Course
     description: Courses (route/event sections) of a project
   - name: Team
@@ -276,7 +278,7 @@ paths:
       summary: Delete a project
       description: |
         Deletes the project with everything that belongs to it, in one transaction: teams (with their notes),
-        courses, share configuration, plan, **designs and uploaded design images**, the start/end points, the
+        courses, share configuration, plan, **designs and uploaded design images**, the end point, the
         addresses of points and teams, and the participant data without a foreign key (audit entries and queued or
         sent emails of the project's teams, which contain recipient addresses).
 
@@ -332,76 +334,6 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '500': { $ref: '#/components/responses/InternalError' }
-  /project/{project_id}/start_point:
-    parameters:
-      - $ref: '#/components/parameters/ProjectId'
-    get:
-      tags: [Project]
-      operationId: getStartPoint
-      summary: Read the start point
-      description: |
-        Returns the start point of the project.
-
-        **`404` has two causes** (distinguishable only by the message): the project was not found or is
-        foreign (`Project with id ... not found`), or the project has no start point
-        (`Starting point for project ... not found`).
-      responses:
-        '200':
-          description: Start point.
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/Point' }
-        '400': { $ref: '#/components/responses/BadRequest' }
-        '401': { $ref: '#/components/responses/Unauthorized' }
-        '403': { $ref: '#/components/responses/Forbidden' }
-        '404': { $ref: '#/components/responses/NotFound' }
-        '500': { $ref: '#/components/responses/InternalError' }
-    patch:
-      tags: [Project]
-      operationId: setStartPoint
-      summary: Set or replace the start point
-      description: |
-        Upsert semantics, in **one transaction**:
-        1. read the previous start point id (`404` if the project does not exist or is foreign),
-        2. insert the new address and the new point (with freshly generated ids),
-        3. point the project to the new point,
-        4. if there was one: delete the old point and its address,
-        5. mark the project's plan as stale (`stale_at = now`) if it exists and is not stale yet.
-           If no plan exists nothing happens.
-
-        On any error the transaction is rolled back.
-
-        **Error scenarios:** validation (address empty/over 500 characters, coordinates out of range,
-        name empty/over 200 characters, `time` not `HH:MM`) -> `400`; project not found/foreign -> `404`.
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: { $ref: '#/components/schemas/Point' }
-      responses:
-        '200': { description: 'Start point set. Empty body.' }
-        '400': { $ref: '#/components/responses/BadRequest' }
-        '401': { $ref: '#/components/responses/Unauthorized' }
-        '403': { $ref: '#/components/responses/Forbidden' }
-        '404': { $ref: '#/components/responses/NotFound' }
-        '500': { $ref: '#/components/responses/InternalError' }
-    delete:
-      tags: [Project]
-      operationId: deleteStartPoint
-      summary: Remove the start point
-      description: |
-        Removes the reference on the project, deletes point and address and marks the plan as stale
-        (see `PATCH`). Everything in one transaction.
-
-        **Error scenarios:** project not found/foreign -> `404`; no start point set -> `404`
-        (`Starting point for project ... not found`). The call is therefore **not idempotent**.
-      responses:
-        '200': { description: 'Start point removed. Empty body.' }
-        '400': { $ref: '#/components/responses/BadRequest' }
-        '401': { $ref: '#/components/responses/Unauthorized' }
-        '403': { $ref: '#/components/responses/Forbidden' }
-        '404': { $ref: '#/components/responses/NotFound' }
-        '500': { $ref: '#/components/responses/InternalError' }
   /project/{project_id}/end_point:
     parameters:
       - $ref: '#/components/parameters/ProjectId'
@@ -428,7 +360,7 @@ paths:
       operationId: setEndPoint
       summary: Set or replace the end point
       description: |
-        Identical to `PATCH .../start_point`, but for the end point: the new point is created, the old
+        Sets the end point of the project (a Cook & Run has no start point): the new point is created, the old
         point and its address are deleted, the plan is marked stale (all transactional).
       requestBody:
         required: true
@@ -447,7 +379,7 @@ paths:
       operationId: deleteEndPoint
       summary: Remove the end point
       description: |
-        Like `DELETE .../start_point`, but for the end point. `404` if the project or the end point does
+        Removes the end point. `404` if the project or the end point does
         not exist. Not idempotent.
       responses:
         '200': { description: 'End point removed. Empty body.' }
@@ -502,7 +434,7 @@ paths:
            The lock is held until the end of the transaction, so concurrent creations for the same project are
            serialized and the limit cannot be exceeded by a race.
         2. Count the existing courses of the project. If it is **greater than 8** (i.e. 9 already exist) the
-           request is rejected -> `400` (`Course limit reached for project ...`). **At most 9 courses per project.**
+           request is rejected -> `400` (`Course limit reached for project ...`). **At most 3 courses per project.**
         3. `INSERT`. If the `course_id` already exists (also if it belongs to a *different* project)
            -> `409` (`Course with id ... already exists`); nothing is changed.
 
@@ -864,6 +796,159 @@ paths:
         '409': { description: 'The team has canceled.' }
         '429': { description: 'Too many requests (stricter limit for this route).' }
         '500': { $ref: '#/components/responses/InternalError' }
+  /project/{project_id}/team/{team_id}/person:
+    post:
+      tags: [Person]
+      operationId: createPerson
+      summary: Add a member to a team
+      description: |
+        Adds a member (never a main contact: that one is created with the team). Allowed for the organiser (JWT) and the
+        main contact (`x-access-token`); a member's own key can not add members (`403`).
+
+        The member gets a **key of its own** (`access_token` in the response, for the organiser and the main contact to
+        pass the link on) and, if an email address was given, **a mail with the link** to complete the details. A member
+        completes its details with `PATCH` and the own key; **dietary information (health data, Art. 9 GDPR) can only
+        be entered by the member itself with its own consent**, never by the main contact or on its behalf.
+
+        After `edit_deadline` the main contact can no longer add members (`400`); the organiser can. At most 20 persons per
+        team including the main contact (`400`). Rate limited like the other write endpoints.
+      security: [ { bearerAuth: [] }, { teamAccessToken: [] } ]
+      parameters:
+        - $ref: '#/components/parameters/ProjectId'
+        - $ref: '#/components/parameters/TeamId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: { type: string, minLength: 1, maxLength: 200 }
+                mail: { type: string, format: email, maxLength: 254, nullable: true }
+                phone: { type: string, maxLength: 50, nullable: true }
+      responses:
+        '200': { description: 'Created.', content: { application/json: { schema: { $ref: '#/components/schemas/Person' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    get:
+      tags: [Person]
+      operationId: listPersons
+      summary: The persons of a team
+      description: |
+        Main contact first, then the members in the order they were added. **What a caller sees:**
+
+        | Caller | Main contact | Members |
+        |---|---|---|
+        | Organiser (JWT) | everything | everything incl. dietary information and key |
+        | Main contact (`x-access-token`) | everything about itself | name, mail, phone, key; of the dietary information only `has_diets`/`consented`, **never the text** |
+
+        A member's own key can not list the team (`403`). Canceled teams have no persons any more (`409` for the team key).
+      security: [ { bearerAuth: [] }, { teamAccessToken: [] } ]
+      parameters:
+        - $ref: '#/components/parameters/ProjectId'
+        - $ref: '#/components/parameters/TeamId'
+      responses:
+        '200': { description: 'The persons.', content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/Person' } } } } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /project/{project_id}/team/{team_id}/person/{person_id}:
+    parameters:
+      - $ref: '#/components/parameters/ProjectId'
+      - $ref: '#/components/parameters/TeamId'
+      - name: person_id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      tags: [Person]
+      operationId: getPerson
+      summary: One person
+      description: |
+        Authentication: JWT (organiser), `x-access-token` (main contact) **or `x-person-token`** (the member itself).
+        A wrong key, a person of another team or project and a missing person all answer `404 Person not found`, so a key
+        can not be guessed from the difference. The person's own key sees everything about itself (without echoing the key).
+      security: [ { bearerAuth: [] }, { teamAccessToken: [] }, { personAccessToken: [] } ]
+      responses:
+        '200': { description: 'The person.', content: { application/json: { schema: { $ref: '#/components/schemas/Person' } } } }
+        '404': { $ref: '#/components/responses/NotFound' }
+    patch:
+      tags: [Person]
+      operationId: updatePerson
+      summary: Change a member (full overwrite)
+      description: |
+        * **Member (own key):** may change everything about itself. `diets` is new or changed -> `diets_consent_version`
+          is required (`400` without it); the server stores it with the time. Unchanged `diets` keep their record; empty
+          `diets` is the withdrawal and deletes the record.
+        * **Main contact (team key):** may keep name, mail and phone of a member in order. It can neither enter nor change
+          the member's dietary information: a non-empty `diets` that differs from what is stored answers `403`.
+          A new mail address sends the member the link there.
+        * **Organiser (JWT):** everything; dietary information entered by him has no consent record and is not passed on in the plan.
+
+        The **main contact** itself is part of the team: change it with the team (`400` here).
+
+        After `edit_deadline` only the withdrawal (deleting `diets`, nothing else changed) is accepted from members and
+        the main contact; the organiser is not held back.
+      security: [ { bearerAuth: [] }, { teamAccessToken: [] }, { personAccessToken: [] } ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: { type: string, minLength: 1, maxLength: 200 }
+                mail: { type: string, format: email, maxLength: 254, nullable: true }
+                phone: { type: string, maxLength: 50, nullable: true }
+                diets: { type: string, maxLength: 500, nullable: true }
+                diets_consent_version: { type: string, maxLength: 40, nullable: true }
+      responses:
+        '200': { description: 'The person.', content: { application/json: { schema: { $ref: '#/components/schemas/Person' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      tags: [Person]
+      operationId: deletePerson
+      summary: Delete a member and everything about them
+      description: |
+        Possible at any time, also after `edit_deadline` (Art. 17 GDPR). Allowed for the member itself, the main contact
+        and the organiser. The main contact can not be deleted on its own (`400`): it goes when the team cancels.
+      security: [ { bearerAuth: [] }, { teamAccessToken: [] }, { personAccessToken: [] } ]
+      responses:
+        '200': { description: 'Deleted. Empty body.' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /project/{project_id}/team/{team_id}/person/{person_id}/primary:
+    parameters:
+      - $ref: '#/components/parameters/ProjectId'
+      - $ref: '#/components/parameters/TeamId'
+      - name: person_id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    post:
+      tags: [Person]
+      operationId: makePersonPrimary
+      summary: Make a member the main contact
+      description: |
+        Authentication: JWT (organiser) or `x-access-token` (the team key, i.e. everyone who has the team link).
+        A member's own key may not do it (`404`). After `edit_deadline` only the organiser may.
+
+        The main contact is part of the team, so the team's **mail, phone, dietary information and `contact_name` become
+        those of the new main contact**; dietary information and its consent record stay with the person they belong to.
+        The former main contact becomes a member with an own key (and gets the link by mail if they have an address).
+        If the mail address of the team changes with it, it is not confirmed any more: the new address gets the
+        confirmation mail again (as after a change of the address in the team data).
+
+        Making the main contact the main contact again does nothing (`200`).
+      security: [ { bearerAuth: [] }, { teamAccessToken: [] } ]
+      responses:
+        '200': { description: 'The new main contact.', content: { application/json: { schema: { $ref: '#/components/schemas/Person' } } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
   /project/{project_id}/team/{team_id}/cancel:
     parameters:
       - $ref: '#/components/parameters/ProjectId'
@@ -871,25 +956,31 @@ paths:
     post:
       tags: [Team Self-Service]
       operationId: cancelTeam
-      summary: Cancel a team (self-service)
+      summary: Cancel a team and delete its personal data (self-service)
       description: |
-        A participant cancels their team. The team is **not deleted** but gets `status=canceled`, `canceled_at`
-        and an optional `cancel_reason`. Authentication only via `x-access-token`.
-        The body is required (at least `{}`).
+        A participant cancels their team. **Canceling and deleting the own data is one action**: the team gets
+        `status=canceled` and `canceled_at`, and everything personal is deleted at once: mail, phone, address, members,
+        diets (with the consent record), the age confirmation and the account the team registered with. What stays for
+        the organiser is the team name, his own notes and the fact that the team canceled. Earlier audit entries of the
+        team are anonymised, mails that are still queued for the team are deleted.
+        Authentication only via `x-access-token`. There is no body.
+
+        The cancellation is possible **at any time**, also after `edit_deadline` (Art. 7 Abs. 3 and Art. 17 GDPR
+        do not depend on a deadline).
 
         **Flow (one transaction):**
         1. Lock the team by token -> `404` if the combination is wrong.
         2. If the team is already canceled -> `200` immediately (idempotent, no further actions).
            Otherwise, if the audit log of the team already holds 255 entries -> `409` (the cancellation would have to
            write another entry).
-        3. Load the share configuration -> `404` if none exists (cancellation is then impossible too).
-        4. `edit_deadline` passed -> `400` (`Registration deadline for project ... exceeded`).
-        5. Save status/reason, audit entry `canceled`, mark the plan stale.
+        3. Load the share configuration -> `404` if none exists.
+        4. Delete the personal data, empty the address, delete queued mails, anonymise the audit entries.
+        5. Audit entry `canceled`, mark the plan stale.
         6. With `notify_admin_on_cancel` and an admin email: write an admin notification to the outbox.
 
         It is **not** checked whether the email address is verified.
 
-        **Error scenarios:** header missing -> `400`; `reason` longer than 1,000 characters or invalid JSON -> `400`.
+        **Error scenarios:** header missing -> `400`.
       security:
         - teamAccessToken: []
       parameters:
@@ -897,11 +988,6 @@ paths:
           in: header
           required: true
           schema: { type: string }
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: { $ref: '#/components/schemas/TeamCancel' }
       responses:
         '200': { description: 'Team canceled (or already was). Empty body.' }
         '400': { $ref: '#/components/responses/BadRequest' }
@@ -1060,10 +1146,12 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [project_name, invite_text, require_email_verification, default_needs_check, allowed_fields, required_fields, review_trigger_fields, registration_full, plan_published, created]
+                required: [project_name, event_date, invite_text, default_language, require_email_verification, default_needs_check, allowed_fields, required_fields, review_trigger_fields, registration_full, plan_published, created]
                 properties:
                   project_name: { type: string }
+                  event_date: { type: string, format: date-time, description: 'The day of the event.' }
                   invite_text: { type: string }
+                  default_language: { type: string, enum: [de, en], description: 'The language the registration page opens in. The guest can switch.' }
                   require_email_verification: { type: boolean }
                   default_needs_check: { type: boolean }
                   allowed_fields:
@@ -1193,7 +1281,7 @@ paths:
         The plan has the same id as the project (1:1). `stale_since` is only present if the plan is marked as **stale**.
 
         The plan is **not computed** by the server; the client stores it via `PATCH`. It is marked stale automatically
-        when the start/end point changes, a team is created, deleted or canceled, or a team's address changes.
+        when the end point changes, a team is created, deleted or canceled, or a team's address changes.
 
         **Error scenarios:** no plan exists **or** the project is unknown/foreign -> `404`
         (`Plan in project ... with user id ... not found`); the two cases cannot be distinguished.
@@ -1337,6 +1425,10 @@ paths:
           (then the `HostDTO` is the team itself), in the order of the plan list.
         * `host_guest`: guests of the hosting where the team is the host. If the team hosts **several** courses, only
           the guest list of the **last** hosting is returned.
+        * A team that is **not released** gets no plan: `403` (`Team has not been released yet; the plan is not
+          available`). Not released means: status `review`, or the mail address is not confirmed although the share
+          config has `require_email_verification`. Such a registration must not read the addresses and phone numbers
+          of other teams (Art. 5 Abs. 1 lit. c, Art. 25, Art. 32 GDPR). The project owner (JWT) is not held back.
         * A **canceled** team that authenticates with its `x-access-token` gets no plan any more: `409`
           (`Team has canceled its participation; no data is available`). The project owner (JWT) still sees it.
 
@@ -1694,7 +1786,7 @@ paths:
       operationId: exportAccountData
       summary: Export all data stored about the logged-in user (Art. 15, 20 GDPR)
       description: |
-        Returns one JSON document (as a download) with all projects of the user: metadata, start/end point, courses,
+        Returns one JSON document (as a download) with all projects of the user: metadata, end point, courses,
         registration configuration, plan, and all teams with their notes and audit entries. The secret access tokens
         of the teams are **not** part of the export (they are credentials, not data about a person). Uploaded images
         of designs are available through the design image endpoints.
@@ -1709,6 +1801,52 @@ paths:
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '500': { $ref: '#/components/responses/InternalError' }
+  /me/terms:
+    get:
+      tags: [Privacy]
+      operationId: getTermsStatus
+      summary: Has the user accepted the current terms of use?
+      description: The terms of use contain the data processing agreement (Art. 28 GDPR). Without them no project can be created (`403`).
+      responses:
+        '200':
+          description: Status
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [current_version, accepted]
+                properties:
+                  current_version: { type: string, example: '2026-11-27' }
+                  accepted: { type: boolean }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    put:
+      tags: [Privacy]
+      operationId: acceptTerms
+      summary: Accept the current terms of use
+      description: Stores version and time as proof. Only the current version can be accepted (`400` otherwise). Idempotent.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [version]
+              properties:
+                version: { type: string }
+      responses:
+        '200':
+          description: Accepted
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  current_version: { type: string }
+                  accepted: { type: boolean }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
   /me:
     delete:
       tags: [Privacy]
@@ -1751,7 +1889,12 @@ components:
       type: apiKey
       in: header
       name: x-access-token
-      description: Secret access token of a single team (self-service, no Keycloak login).
+      description: Secret access token of a single team (self-service, no Keycloak login). Whoever holds it is the main contact of the team.
+    personAccessToken:
+      type: apiKey
+      in: header
+      name: x-person-token
+      description: Own key of a member of a team. Opens that person only.
   parameters:
     ProjectId:
       name: project_id
@@ -2010,8 +2153,16 @@ components:
         - notify_admin_on_review
         - notify_admin_on_create
         - notify_admin_on_cancel
+        - organizer_name
+        - organizer_email
+        - require_adult
       properties:
         invite_text: { type: string, minLength: 1, maxLength: 5000, description: 'Invitation text for the public registration page.' }
+        organizer_name: { type: string, minLength: 1, maxLength: 200, description: 'Who is responsible for the event. Shown to the guests (Art. 13 Abs. 1 lit. a GDPR).' }
+        organizer_email: { type: string, format: email, maxLength: 254, description: 'Contact of the organiser for the guests (questions, data protection requests).' }
+        organizer_address: { type: string, maxLength: 500, nullable: true, description: 'Optional postal address of the organiser.' }
+        require_adult: { type: boolean, description: 'Participation only for adults. A guest has to confirm it when registering (`adult_confirmed`).' }
+        default_language: { type: string, enum: [de, en], default: en, description: 'The language the registration page of the share link opens in. Optional, English if missing.' }
         require_email_verification: { type: boolean, description: 'Teams must confirm their email address via a link.' }
         default_needs_check: { type: boolean, description: 'Newly registered teams are marked as "review" by default.' }
         allowed_fields:
@@ -2027,7 +2178,8 @@ components:
           items: { $ref: '#/components/schemas/RequiredField' }
           description: |
             What a guest has to enter (b). Must be a subset of `allowed_fields`; with `require_email_verification`
-            it must contain `mail` (otherwise `400`).
+            it must contain `mail` (otherwise `400`). **`diets` can never be required** (`400`): it is health data
+            and the consent to it has to be voluntary (Art. 7 Abs. 4 GDPR).
         max_teams: { type: integer, minimum: 1, maximum: 128, nullable: true, description: 'Maximum number of teams for participants; `null` = only the global limit of 255 applies.' }
         registration_deadline: { type: string, format: date-time, nullable: true, description: 'Registration deadline for new teams.' }
         edit_deadline: { type: string, format: date-time, nullable: true, description: 'Deadline until which teams may edit or cancel themselves.' }
@@ -2074,6 +2226,9 @@ components:
         phone: { type: string, maxLength: 50, nullable: true }
         members: { type: integer, format: int32, minimum: 1, maximum: 255, nullable: true }
         diets: { type: string, maxLength: 500, nullable: true }
+        contact_name: { type: string, maxLength: 200, nullable: true, description: 'Name of the main contact person (a first name is enough). Empty: the team name is used. The mail, phone and dietary information of the team belong to this person and are stored in the table `person`.' }
+        diets_consent_version: { type: string, maxLength: 40, nullable: true, description: 'Version of the consent text the guest agreed to for the dietary information (Art. 9 Abs. 2 lit. a GDPR). **Required whenever `diets` is set** (`400` otherwise). The server stores it together with the time.' }
+        adult_confirmed: { type: boolean, default: false, description: 'The guest confirms the age condition. Required (`400`) if the share config has `require_adult`.' }
     TeamUpdate:
       type: object
       required: [name, address]
@@ -2091,10 +2246,7 @@ components:
         phone: { type: string, maxLength: 50, nullable: true }
         members: { type: integer, format: int32, minimum: 1, maximum: 255, nullable: true }
         diets: { type: string, maxLength: 500, nullable: true }
-    TeamCancel:
-      type: object
-      properties:
-        reason: { type: string, maxLength: 1000, nullable: true, description: 'Optional cancellation reason.' }
+        diets_consent_version: { type: string, maxLength: 40, nullable: true, description: 'Needed when a guest sets or changes `diets`; an unchanged value keeps the stored record, deleting `diets` deletes the record. Not needed for the organiser. The dietary information can always be deleted, also after `edit_deadline` (withdrawal of the consent).' }
     Team:
       type: object
       required: [id, project_id, name, address, created, edited, status, access_token]
@@ -2382,30 +2534,73 @@ components:
           maxItems: 128
           description: Team ids of the project. Duplicate ids result in `400`.
           items: { type: string, format: uuid }
+    Person:
+      type: object
+      required: [id, is_primary, name, has_diets, consented, created, edited]
+      properties:
+        id: { type: string, format: uuid }
+        is_primary: { type: boolean, description: 'The main contact of the team (registered it). Exactly one per team.' }
+        name: { type: string }
+        mail: { type: string, nullable: true }
+        phone: { type: string, nullable: true }
+        diets: { type: string, nullable: true, description: 'Only for the organiser, the person itself and the main contact for its own record. Never for the main contact looking at a member.' }
+        has_diets: { type: boolean, description: 'The person has dietary information (also when this caller does not see it).' }
+        diets_consent_at: { type: string, format: date-time, nullable: true }
+        consented: { type: boolean }
+        access_token: { type: string, nullable: true, description: "A member's own key, for the organiser and the main contact to pass the link on. Not echoed to the member itself, and not set for the main contact." }
+        created: { type: string, format: date-time }
+        edited: { type: string, format: date-time }
+    PlanContact:
+      type: object
+      required: [name, phone]
+      description: A way to reach a team. A team shows at most **two**, the main contact first, so that somebody picks up when one is busy cooking.
+      properties:
+        name: { type: string, description: 'Name of the person (a first name is enough).' }
+        phone: { type: string }
+    PlanDietNote:
+      type: object
+      required: [person, text]
+      description: Dietary information of one person. Only what that person consented to pass on (the consent is stored with the entry). Entries typed in by the organiser (no consent record) are not part of the plan.
+      properties:
+        person: { type: string }
+        text: { type: string }
     TeamPlanHost:
       type: object
-      required: [name, address]
+      required: [name, address, contacts, diet_notes]
       properties:
         name: { type: string }
         address: { $ref: '#/components/schemas/Address' }
-        phone: { type: string, nullable: true }
+        contacts:
+          type: array
+          maxItems: 2
+          items: { $ref: '#/components/schemas/PlanContact' }
         members: { type: integer, nullable: true }
-        diets: { type: string, nullable: true }
+        diet_notes:
+          type: array
+          items: { $ref: '#/components/schemas/PlanDietNote' }
     TeamPlanGuest:
       type: object
-      required: [name]
+      required: [name, contacts, diet_notes]
       properties:
         name: { type: string }
-        phone: { type: string, nullable: true }
+        contacts:
+          type: array
+          maxItems: 2
+          items: { $ref: '#/components/schemas/PlanContact' }
         members: { type: integer, nullable: true }
-        diets: { type: string, nullable: true }
+        diet_notes:
+          type: array
+          items: { $ref: '#/components/schemas/PlanDietNote' }
     TeamPlanVisitHost:
       type: object
-      required: [name, address]
+      required: [name, address, contacts]
       properties:
         name: { type: string }
         address: { $ref: '#/components/schemas/Address' }
-        phone: { type: string, nullable: true }
+        contacts:
+          type: array
+          maxItems: 2
+          items: { $ref: '#/components/schemas/PlanContact' }
     TeamPlanVisitation:
       type: array
       minItems: 2

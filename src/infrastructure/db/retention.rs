@@ -20,12 +20,14 @@ pub struct DueProject {
 
 impl RetentionRepository {
     /// Projects whose event is more than `days` ago and that still hold
-    /// participant data (teams, registration link or plan).
+    /// participant data (teams, registration link or plan). Also due: projects with a team
+    /// that registered more than `max_age_days` ago, whatever the event date says.
     #[tracing::instrument(skip(self, executor))]
     pub async fn projects_with_expired_participant_data<'e, E>(
         &self,
         executor: E,
         days: i64,
+        max_age_days: i64,
         limit: i64,
     ) -> Result<Vec<DueProject>, AppError>
     where
@@ -33,14 +35,17 @@ impl RetentionRepository {
     {
         sqlx::query_as::<_, DueProject>(
             "SELECT p.id, p.user_id FROM project p
-             WHERE p.occur < now() - make_interval(days => $1::int)
+             WHERE (p.occur < now() - make_interval(days => $1::int)
+                    OR EXISTS (SELECT 1 FROM team o WHERE o.project_id = p.id
+                                 AND o.created < now() - make_interval(days => $2::int)))
                AND (EXISTS (SELECT 1 FROM team t WHERE t.project_id = p.id)
                     OR EXISTS (SELECT 1 FROM share s WHERE s.id = p.id)
                     OR EXISTS (SELECT 1 FROM plan pl WHERE pl.id = p.id))
              ORDER BY p.occur
-             LIMIT $2",
+             LIMIT $3",
         )
         .bind(days)
+        .bind(max_age_days)
         .bind(limit)
         .fetch_all(executor)
         .await
@@ -161,17 +166,19 @@ impl RetentionRepository {
         E: sqlx::PgExecutor<'e>,
     {
         sqlx::query_scalar::<_, Uuid>(
-            "UPDATE team SET mail = NULL, phone = NULL, diets = NULL, cancel_reason = NULL
-             WHERE id IN (
+            "WITH due AS (
                  SELECT id FROM team
                  WHERE status = 'canceled'
                    AND canceled_at < now() - make_interval(days => $1::int)
-                   AND (mail IS NOT NULL OR phone IS NOT NULL OR diets IS NOT NULL
-                        OR cancel_reason IS NOT NULL)
+                   AND (cancel_reason IS NOT NULL
+                        OR EXISTS (SELECT 1 FROM person p WHERE p.team_id = team.id))
                  ORDER BY canceled_at
                  LIMIT $2
                  FOR UPDATE SKIP LOCKED
-             )
+             ),
+             gone AS (DELETE FROM person WHERE team_id IN (SELECT id FROM due))
+             UPDATE team SET cancel_reason = NULL
+             WHERE id IN (SELECT id FROM due)
              RETURNING id",
         )
         .bind(days)

@@ -24,6 +24,8 @@ pub enum EmailType {
     Invitation,
     RouteUpdate,
     AdminNotification,
+    /// A member of a team gets the link to complete his or her own details.
+    PersonInvitation,
 }
 
 #[derive(Debug, Clone)]
@@ -44,10 +46,27 @@ pub enum AdminNotificationReason {
 pub struct RouteUpdateMail {
     pub team_name: String,
     pub project_name: String,
+    /// A route mail went to this team before: this one is an update and says so.
+    #[serde(default)]
+    pub is_update: bool,
     /// Needed to build the links at send time. Optional so that rows that
     /// were queued before this field existed can still be read.
     #[serde(default)]
     pub project_id: Option<Uuid>,
+}
+
+/// The mail to a member of a team: the team (or its main contact) entered the address, the member
+/// completes the details with the own key, in particular the dietary information that nobody
+/// else can consent to.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PersonInvitationMail {
+    pub person_name: String,
+    pub team_name: String,
+    pub project_name: String,
+    pub project_id: Uuid,
+    pub person_id: Uuid,
+    /// The member's own key. Part of the link, removed from the row once the mail is sent.
+    pub access_token: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

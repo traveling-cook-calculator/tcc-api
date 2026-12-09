@@ -28,7 +28,7 @@ bestimmt sind?*
 
 | # | Schwere | Fund | Status |
 |---|---|---|---|
-| 1 | hoch | **Mail-Bestätigung bewies nichts**: `POST …/verify` prüfte nur den Zugangstoken, wer den Teamlink hatte, konnte „bestätigen“ (auch `require_email_verification` umgehbar). | **behoben**: serverseitig erzeugtes Verify-Secret (UUIDv4), nur der SHA-256-Hash liegt in der DB, das Secret steht nur im Mail-Link, einmalig, konstanter Zeitvergleich, bei jedem erneuten Versand ersetzt (Migration `20261114_team_flow`) |
+| 1 | hoch | **Mail-Bestätigung bewies nichts**: `POST …/verify` prüfte nur den Zugangstoken, wer den Teamlink hatte, konnte „bestätigen“ (auch `require_email_verification` umgehbar). | **behoben**: serverseitig erzeugtes Verify-Secret (UUIDv4), nur der SHA-256-Hash liegt in der DB, das Secret steht nur im Mail-Link, einmalig, konstanter Zeitvergleich, bei jedem erneuten Versand ersetzt (Migration `20261127_initial`, vorher `20261114_team_flow`) |
 | 2 | mittel | **Gast konnte per Token das ganze Team löschen** (`POST …/erase`). | **behoben**: Endpunkt entfernt. Löschen nur durch den Organisator („Absage bestätigen“); die Absage löscht Adresse, Ernährungshinweise und Personenzahl sofort. Rest-Risiko Art. 17 siehe `DATENSCHUTZ.md` |
 | 3 | mittel | **Gast-DTO verriet interne Felder**: `created_by_user` (Keycloak-ID des Organisators bei von ihm angelegten Teams), `last_route_hash`, der eigene Token. | **behoben**: eigenes schlankes `TeamSelfDTO` |
 | 4 | mittel | **Plan ohne Design**: der Server lieferte den Plan, nur der Client fiel auf ein „klassisches Blatt“ zurück. | **behoben**: ohne aktives Design `404 no_active_design` für Teams, Route-Mails `422`; die Seite fragt gar nicht erst an (`plan_published`) |

@@ -22,8 +22,7 @@ mod team;
 /// It comes on top of the general limit. (A macro, because the layer's type is unwieldy.)
 macro_rules! strict {
     ($state:expr) => {
-        GovernorLayer::new($state.strict_limit.clone())
-            .error_handler(crate::rate_limit_response)
+        GovernorLayer::new($state.strict_limit.clone()).error_handler(crate::rate_limit_response)
     };
 }
 

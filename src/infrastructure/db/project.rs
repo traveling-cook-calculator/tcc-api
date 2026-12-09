@@ -28,7 +28,6 @@ impl ProjectEntity {
             created: self.created,
             edited: self.edited,
             occur: self.occur,
-            start_point: None,
             end_point: None,
             admin_notification_email: self.admin_notification_email.clone(),
         }
@@ -135,7 +134,7 @@ impl ProjectRepository {
 
         let query = format!(
             "SELECT id, user_id, name, created, edited, occur,
-            start_point, end_point, 
+            end_point,
             admin_notification_email
             FROM project
             WHERE user_id = $1
@@ -183,7 +182,7 @@ impl ProjectRepository {
     {
         sqlx::query_as::<_, ProjectEntity>(
             "SELECT id, user_id, name, created, edited, occur,
-                    start_point, end_point,
+                    end_point,
                     admin_notification_email
              FROM project WHERE id = $1 AND user_id = $2",
         )
@@ -284,7 +283,7 @@ impl ProjectRepository {
     {
         sqlx::query_as::<_, ProjectEntity>(
             "SELECT id, user_id, name, created, edited, occur,
-                    start_point, end_point,
+                    end_point,
                     admin_notification_email
              FROM project WHERE id = $1",
         )
@@ -320,81 +319,6 @@ impl ProjectRepository {
             .await
             .map_err(AppError::from)?
             .rows_affected();
-
-        if affected == 0 {
-            return Err(AppError::project_not_found(*id_filter));
-        }
-        Ok(())
-    }
-
-    // -- start_point ------------------------------------------------
-
-    #[tracing::instrument(skip(self, executor))]
-    pub async fn select_start_point_id<'e, E>(
-        &self,
-        executor: E,
-        id_filter: &Uuid,
-        user_id_filter: &str,
-    ) -> Result<Option<Uuid>, AppError>
-    where
-        E: sqlx::PgExecutor<'e>,
-    {
-        sqlx::query_scalar("SELECT start_point FROM project WHERE id = $1 AND user_id = $2")
-            .bind(id_filter)
-            .bind(user_id_filter)
-            .fetch_one(executor)
-            .await
-            .map_err(|e| match e {
-                sqlx::Error::RowNotFound => AppError::project_not_found(*id_filter),
-                other => AppError::from(other),
-            })
-    }
-
-    #[tracing::instrument(skip(self, executor))]
-    pub async fn update_start_point<'e, E>(
-        &self,
-        executor: E,
-        id_filter: &Uuid,
-        user_id_filter: &str,
-        point_id: &Uuid,
-    ) -> Result<(), AppError>
-    where
-        E: sqlx::PgExecutor<'e>,
-    {
-        let affected =
-            sqlx::query("UPDATE project SET start_point = $1 WHERE id = $2 AND user_id = $3")
-                .bind(point_id)
-                .bind(id_filter)
-                .bind(user_id_filter)
-                .execute(executor)
-                .await
-                .map_err(AppError::from)?
-                .rows_affected();
-
-        if affected == 0 {
-            return Err(AppError::project_not_found(*id_filter));
-        }
-        Ok(())
-    }
-
-    #[tracing::instrument(skip(self, executor))]
-    pub async fn clear_start_point<'e, E>(
-        &self,
-        executor: E,
-        id_filter: &Uuid,
-        user_id_filter: &str,
-    ) -> Result<(), AppError>
-    where
-        E: sqlx::PgExecutor<'e>,
-    {
-        let affected =
-            sqlx::query("UPDATE project SET start_point = NULL WHERE id = $1 AND user_id = $2")
-                .bind(id_filter)
-                .bind(user_id_filter)
-                .execute(executor)
-                .await
-                .map_err(AppError::from)?
-                .rows_affected();
 
         if affected == 0 {
             return Err(AppError::project_not_found(*id_filter));

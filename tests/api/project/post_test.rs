@@ -70,11 +70,34 @@ fn test_create_project_missing_admin_notification_email() {
     );
 }
 
+/// An organiser has to accept the current terms of use (they contain the data processing
+/// agreement) before he can create a project. Accepting twice is harmless.
+pub fn accept_terms(token: &str) {
+    let (client, base_url) = get_client();
+    let status: serde_json::Value = client
+        .get(format!("{}/me/terms", base_url))
+        .header("authorization", format!("Bearer {}", token))
+        .header("x-forwarded-for", "127.0.0.1")
+        .send()
+        .expect("Failed to send request")
+        .json()
+        .expect("Failed to parse JSON");
+    let res = client
+        .put(format!("{}/me/terms", base_url))
+        .header("authorization", format!("Bearer {}", token))
+        .header("x-forwarded-for", "127.0.0.1")
+        .json(&json!({ "version": status["current_version"] }))
+        .send()
+        .expect("Failed to send request");
+    assert!(res.status().is_success(), "Response: {:#?}", res);
+}
+
 fn execute_create(
     project_id: &Uuid,
     payload: serde_json::Value,
     token: &str,
 ) -> reqwest::blocking::Response {
+    accept_terms(token);
     let (client, base_url) = get_client();
     client
         .post(format!("{}/project/{}", base_url, project_id))

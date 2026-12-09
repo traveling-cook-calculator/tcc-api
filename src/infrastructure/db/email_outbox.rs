@@ -14,6 +14,7 @@ enum EmailTypeEntity {
     Invitation,
     RouteUpdate,
     AdminNotification,
+    PersonInvitation,
 }
 
 impl EmailTypeEntity {
@@ -22,6 +23,7 @@ impl EmailTypeEntity {
             EmailType::Invitation => EmailTypeEntity::Invitation,
             EmailType::RouteUpdate => EmailTypeEntity::RouteUpdate,
             EmailType::AdminNotification => EmailTypeEntity::AdminNotification,
+            EmailType::PersonInvitation => EmailTypeEntity::PersonInvitation,
         }
     }
 
@@ -30,6 +32,7 @@ impl EmailTypeEntity {
             EmailTypeEntity::Invitation => EmailType::Invitation,
             EmailTypeEntity::RouteUpdate => EmailType::RouteUpdate,
             EmailTypeEntity::AdminNotification => EmailType::AdminNotification,
+            EmailTypeEntity::PersonInvitation => EmailType::PersonInvitation,
         }
     }
 }
@@ -255,7 +258,12 @@ impl EmailOutboxRepository {
         E: sqlx::PgExecutor<'e>,
     {
         sqlx::query(
-            "UPDATE email_outbox SET status = 'sent', sent_at = $1, last_error = NULL WHERE id = $2",
+            "UPDATE email_outbox
+             SET status = 'sent', sent_at = $1, last_error = NULL,
+                 -- the mail is out: the team token and the confirmation secret are not needed
+                 -- in the table any more
+                 context = context - 'access_token' - 'verify_secret'
+             WHERE id = $2",
         )
         .bind(time)
         .bind(id)

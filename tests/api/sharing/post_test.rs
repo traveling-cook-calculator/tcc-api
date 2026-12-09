@@ -257,6 +257,14 @@ pub fn get_share_create_json(
         "notify_admin_on_cancel".to_string(),
         json!(notify_admin_on_cancel),
     );
+    // who is responsible for the event; no age condition, so the fixtures register teams
+    // without the confirmation (a test of its own covers the condition)
+    json_map.insert("organizer_name".to_string(), json!("Test Organiser"));
+    json_map.insert(
+        "organizer_email".to_string(),
+        json!("organiser@example.org"),
+    );
+    json_map.insert("require_adult".to_string(), json!(false));
 
     if let Some(teams) = max_teams {
         json_map.insert("max_teams".to_string(), json!(teams));

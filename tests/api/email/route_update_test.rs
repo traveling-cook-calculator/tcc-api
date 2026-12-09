@@ -18,10 +18,7 @@ fn patch_plan_referencing(
     let payload = plan_json_referencing_team(host, &[*guest]);
     let (client, base_url) = get_client();
     let res = client
-        .patch(format!(
-            "{}/project/{}/plan",
-            base_url, project_id
-        ))
+        .patch(format!("{}/project/{}/plan", base_url, project_id))
         .header("authorization", format!("Bearer {}", token))
         .json(&payload)
         .header("x-forwarded-for", "127.0.0.1")

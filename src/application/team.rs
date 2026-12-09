@@ -42,7 +42,7 @@ pub const MAX_AUDIT_LOG_ENTRIES_PER_TEAM: u8 = u8::MAX;
 /// Must be called inside the transaction that holds the team row lock
 /// (`select_locked_*`). That lock serializes all modifications of the team, so
 /// the count cannot be raced by another writer.
-async fn ensure_audit_log_capacity(
+pub(crate) async fn ensure_audit_log_capacity(
     conn: &mut sqlx::PgConnection,
     team_id: &Uuid,
 ) -> Result<(), AppError> {
@@ -142,7 +142,7 @@ pub fn configure_invitation_limit(per_hour: i64) {
 
 /// A fresh secret for the confirmation link and its hash. The secret goes into the mail, only
 /// the hash is stored.
-fn new_verify_secret() -> (String, String) {
+pub(crate) fn new_verify_secret() -> (String, String) {
     let secret = Uuid::new_v4().to_string();
     let hash = hash_secret(&secret);
     (secret, hash)
@@ -163,7 +163,7 @@ fn secret_matches(stored_hash: &str, provided_secret: &str) -> bool {
 
 /// Abuse protection: the registration is public, so an address is not proven to belong to the
 /// person who enters it. Only this many invitation mails go to one address per hour.
-async fn ensure_invitation_allowed(
+pub(crate) async fn ensure_invitation_allowed(
     conn: &mut sqlx::PgConnection,
     mail: &str,
     now: &chrono::DateTime<Utc>,
@@ -250,6 +250,18 @@ pub async fn create(db: &Database, user_id: Option<&str>, data: &Team) -> Result
     let team = if let Some((share_config, project)) = participant_context {
         let mut team = data.clone();
 
+        apply_diets_consent(&mut team, None, now, true)?;
+        if share_config.require_adult {
+            if data.adult_confirmed_at.is_none() {
+                return Err(AppError::bad_request(
+                    "the minimum age of the event has to be confirmed".to_string(),
+                ));
+            }
+            team.adult_confirmed_at = Some(now);
+        } else {
+            team.adult_confirmed_at = None;
+        }
+
         team.status = if share_config.default_needs_check {
             TeamStatus::Review
         } else {
@@ -308,7 +320,10 @@ pub async fn create(db: &Database, user_id: Option<&str>, data: &Team) -> Result
 
         team
     } else {
-        data.clone()
+        // The organiser enters the team himself: no consent record is invented for the diets.
+        let mut team = data.clone();
+        apply_diets_consent(&mut team, None, now, false)?;
+        team
     };
 
     AddressRepository.insert(&mut *tx, &team.address).await?;
@@ -407,6 +422,54 @@ fn ensure_fields_allowed(
     Ok(())
 }
 
+fn has_diets(team: &Team) -> bool {
+    team.diets.as_deref().is_some_and(|d| !d.trim().is_empty())
+}
+
+/// Keeps the consent record of the dietary information consistent with the diets themselves
+/// (Art. 7 Abs. 1 and Abs. 3 GDPR, Art. 9 Abs. 2 lit. a GDPR):
+///  * no diets: no consent record either (withdrawal leaves nothing behind),
+///  * diets unchanged: the stored record stays,
+///  * new or changed diets: the client must have sent the version of the consent text the
+///    guest agreed to (`team.diets_consent_version`); the time is set by the server. With
+///    `strict == false` (the organiser enters diets himself) no record is required, but none
+///    is invented either.
+fn apply_diets_consent(
+    team: &mut Team,
+    existing: Option<&Team>,
+    now: chrono::DateTime<Utc>,
+    strict: bool,
+) -> Result<(), AppError> {
+    if !has_diets(team) {
+        team.diets = None;
+        team.diets_consent_at = None;
+        team.diets_consent_version = None;
+        return Ok(());
+    }
+    if let Some(existing) = existing
+        && existing.diets == team.diets
+    {
+        team.diets_consent_at = existing.diets_consent_at;
+        team.diets_consent_version = existing.diets_consent_version.clone();
+        return Ok(());
+    }
+    match team.diets_consent_version.as_deref() {
+        Some(version) if !version.trim().is_empty() && version.len() <= 40 => {
+            team.diets_consent_at = Some(now);
+        }
+        _ if strict => {
+            return Err(AppError::bad_request(
+                "dietary information needs the consent to its processing".to_string(),
+            ));
+        }
+        _ => {
+            team.diets_consent_at = None;
+            team.diets_consent_version = None;
+        }
+    }
+    Ok(())
+}
+
 /// Admin update of a team's master data.
 ///
 /// `new_status` is the status submitted by the admin. If it is `None`, the
@@ -433,6 +496,9 @@ pub async fn update(db: &mut Database, user_id: &str, data: &Team) -> Result<(),
     team.phone = data.phone.clone();
     team.members = data.members.clone();
     team.diets = data.diets.clone();
+    team.contact_name = data.contact_name.clone();
+    team.diets_consent_version = None;
+    apply_diets_consent(&mut team, Some(&existing), now, false)?;
     team.status = data.status.clone();
 
     if data.address != existing.address {
@@ -493,7 +559,18 @@ pub async fn update_by_token(
 
     let share_config = ShareRepository.select(&mut *tx, &data.project_id).await?;
 
-    check_share_config(data, &share_config, false)?;
+    // Withdrawing the consent (deleting the dietary information) must be possible at any time,
+    // so after the edit deadline an update that does nothing else still goes through.
+    let withdraws_diets_only = has_diets(&existing)
+        && !has_diets(data)
+        && data.name == existing.name
+        && data.mail == existing.mail
+        && data.phone == existing.phone
+        && data.members == existing.members
+        && data.address == existing.address;
+    if !withdraws_diets_only {
+        check_share_config(data, &share_config, false)?;
+    }
     ensure_fields_allowed(data, Some(&existing), &share_config)?;
 
     let mut team = existing.clone();
@@ -503,6 +580,9 @@ pub async fn update_by_token(
     team.phone = data.phone.clone();
     team.members = data.members.clone();
     team.diets = data.diets.clone();
+    team.contact_name = data.contact_name.clone();
+    team.diets_consent_version = data.diets_consent_version.clone();
+    apply_diets_consent(&mut team, Some(&existing), now, true)?;
 
     // Only details the organiser lets the guest enter can put the team into review.
     let needs_review = share_config
@@ -513,7 +593,8 @@ pub async fn update_by_token(
             RequiredField::Mail => data.mail != existing.mail,
             RequiredField::Phone => data.phone != existing.phone,
             RequiredField::Members => data.members != existing.members,
-            RequiredField::Diets => data.diets != existing.diets,
+            // Deleting the dietary information is a withdrawal, nothing the organiser must review.
+            RequiredField::Diets => has_diets(data) && data.diets != existing.diets,
         });
 
     if needs_review {
@@ -649,7 +730,6 @@ pub async fn delete(
 pub async fn cancel_by_token(
     db: &mut Database,
     access_token: &str,
-    reason: Option<&str>,
     project_id: &Uuid,
     team_id: &Uuid,
 ) -> Result<(), AppError> {
@@ -671,17 +751,12 @@ pub async fn cancel_by_token(
         .select(&mut *tx, &existing.project_id)
         .await?;
 
-    if let Some(deadline) = share_config.edit_deadline
-        && deadline < Utc::now()
-    {
-        return Err(AppError::deadline_exceeded(deadline, *project_id));
-    }
-
-    // The team keeps nothing but what the organiser needs to get in touch (name, mail, phone,
-    // the reason): diets, members and the address are deleted right away. `update_cancel` clears
-    // diets and members; the address row stays (it is referenced) but is emptied.
+    // Canceling and deleting one's data are the same action and are possible at any time, also
+    // after the edit deadline (Art. 7 Abs. 3 and Art. 17 GDPR must not depend on a deadline).
+    // Everything personal is deleted at once; the organiser keeps the team name, his own notes
+    // and the information that the team canceled.
     TeamRepository
-        .update_cancel(&mut *tx, &existing.id, &now, reason)
+        .update_cancel(&mut *tx, &existing.id, &now)
         .await?;
     AddressRepository
         .update(
@@ -691,6 +766,14 @@ pub async fn cancel_by_token(
                 ..crate::domain::address::Address::default()
             },
         )
+        .await?;
+    // Mails that are still queued for this team hold its address and its token.
+    EmailOutboxRepository
+        .delete_for_team(&mut *tx, &existing.id)
+        .await?;
+    // Earlier audit entries hold old and new values of personal data: they are anonymised.
+    RetentionRepository
+        .redact_audit_of_teams(&mut *tx, &[existing.id])
         .await?;
 
     AuditLogRepository

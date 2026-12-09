@@ -72,6 +72,8 @@ cargo test --test api -- --nocapture
 
 Migrations are plain SQL files in `migrations/` (`*.up.sql` / `*.down.sql`),
 applied by sqlx at startup (guarded by an advisory lock, safe with several pods).
+All earlier migrations were merged into `20261127_initial` when the server was set up anew; add new
+migrations next to it from now on.
 
 ### Project structure
 

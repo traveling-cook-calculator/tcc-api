@@ -43,11 +43,7 @@ fn test_delete_team_wrong_user() {
     get_team(&project_id, &team_id, &user_id, &token);
 }
 
-fn execute_delete(
-    project_id: &Uuid,
-    team_id: &Uuid,
-    token: &str,
-) -> reqwest::blocking::Response {
+fn execute_delete(project_id: &Uuid, team_id: &Uuid, token: &str) -> reqwest::blocking::Response {
     let (client, base_url) = get_client();
     client
         .delete(format!(

@@ -35,12 +35,14 @@ fn test_cancel_team_participant() {
     let canceled_at = json.get("canceled_at").and_then(|v| v.as_str());
     assert!(canceled_at.is_some(), "canceled_at should be set");
 
-    let cancel_reason = json.get("cancel_reason").and_then(|v| v.as_str());
-    assert_eq!(
-        cancel_reason,
-        Some("no longer available"),
-        "cancel_reason should match what was sent"
-    );
+    // canceling is deleting: nothing personal is kept, the organiser keeps the name
+    for field in ["cancel_reason", "mail", "phone", "diets", "members"] {
+        assert!(
+            json.get(field).is_none_or(|v| v.is_null()),
+            "{field} should be deleted by the cancellation"
+        );
+    }
+    assert!(json.get("name").and_then(|v| v.as_str()).is_some());
 }
 
 #[test]
@@ -105,16 +107,10 @@ fn test_cancel_team_idempotent() {
         .get("canceled_at")
         .and_then(|v| v.as_str())
         .expect("Missing canceled_at");
-    let cancel_reason = second_json.get("cancel_reason").and_then(|v| v.as_str());
 
     assert_eq!(
         first_canceled_at, second_canceled_at,
         "canceled_at should not change on a repeated cancel call"
-    );
-    assert_eq!(
-        cancel_reason,
-        Some("first reason"),
-        "cancel_reason from the first call should not be overwritten"
     );
 }
 
@@ -153,7 +149,7 @@ fn test_cancel_team_wrong_token_for_path() {
 }
 
 #[test]
-fn test_cancel_team_edit_deadline_exceeded() {
+fn test_cancel_team_is_possible_after_the_edit_deadline() {
     let project_id = crate::create_project();
     let (admin_token, _) = get_user_1();
     create_share_config(
@@ -172,12 +168,16 @@ fn test_cancel_team_edit_deadline_exceeded() {
     );
     let (team_id, access_token) = create_self_service_team_in(&project_id, false);
 
+    // Canceling deletes the personal data (Art. 7 Abs. 3, Art. 17 GDPR): no deadline applies.
     let res = execute_cancel(&project_id, &team_id, None, Some(&access_token), None);
+    assert!(res.status().is_success(), "Response: {:#?}", res);
+
+    let (admin_token, _) = get_user_1();
+    let res = execute_get_dual_auth(&project_id, &team_id, Some(&admin_token), None);
+    let json: serde_json::Value = res.json().expect("Failed to parse JSON");
     assert_eq!(
-        res.status(),
-        StatusCode::BAD_REQUEST,
-        "Response: {:#?}",
-        res
+        json.get("status").and_then(|v| v.as_str()),
+        Some("canceled")
     );
 }
 

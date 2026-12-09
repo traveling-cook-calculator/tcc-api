@@ -383,7 +383,7 @@ pub fn assert_team_plan_json(json: &serde_json::Value, expected: &ExpectedTeamPl
         assert_phone(visit_host, "visitation host");
         assert_address_json(visit_host, "visitation host");
         assert!(
-            visit_host.get("members").is_none() && visit_host.get("diets").is_none(),
+            visit_host.get("members").is_none() && visit_host.get("diet_notes").is_none(),
             "visitation host must not contain members or diets"
         );
     }
@@ -419,8 +419,18 @@ fn assert_name(json: &serde_json::Value, what: &str) {
     assert_eq!(name, TEAM_NAME, "name of {what} does not match");
 }
 
+/// The numbers come from the team's persons (`contacts`, at most two): the main contact's number
+/// is the first one.
 fn assert_phone(json: &serde_json::Value, what: &str) {
-    let phone = json
+    let contacts = json
+        .get("contacts")
+        .and_then(|v| v.as_array())
+        .unwrap_or_else(|| panic!("Missing contacts of {what}"));
+    assert!(
+        !contacts.is_empty() && contacts.len() <= 2,
+        "contacts of {what}: {contacts:?}"
+    );
+    let phone = contacts[0]
         .get("phone")
         .and_then(|v| v.as_str())
         .unwrap_or_else(|| panic!("Missing phone of {what}"));
@@ -434,11 +444,21 @@ fn assert_members_and_diets(json: &serde_json::Value, what: &str) {
         .unwrap_or_else(|| panic!("Missing members of {what}"));
     assert_eq!(members, TEAM_MEMBERS, "members of {what} does not match");
 
-    let diets = json
-        .get("diets")
-        .and_then(|v| v.as_str())
-        .unwrap_or_else(|| panic!("Missing diets of {what}"));
-    assert_eq!(diets, TEAM_DIETS, "diets of {what} does not match");
+    // Dietary information is passed on only with the consent of the person it is about. The
+    // organiser entered TEAM_DIETS himself (no consent record), so the plan carries no note.
+    let notes = json
+        .get("diet_notes")
+        .and_then(|v| v.as_array())
+        .unwrap_or_else(|| panic!("Missing diet_notes of {what}"));
+    assert!(
+        notes.is_empty(),
+        "diet_notes of {what} without a consent: {notes:?}"
+    );
+    assert!(
+        json.get("diets").is_none(),
+        "the plain `diets` field is gone ({what})"
+    );
+    let _ = TEAM_DIETS;
 }
 
 fn assert_address_json(json: &serde_json::Value, what: &str) {

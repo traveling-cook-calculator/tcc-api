@@ -5,7 +5,7 @@ use crate::{
     create_project,
     plan::{
         change_team_address, get_test::execute_get, hard_delete_team, patch_test::patch_plan,
-        plan_json_referencing_team, set_start_point,
+        plan_json_referencing_team, set_end_point,
     },
     sharing::post_test::create_share_config_default,
     team::{
@@ -104,7 +104,7 @@ fn test_first_staleness_occurrence_wins() {
     let (token, _) = get_user_1();
     patch_plan(&project_id, &token);
 
-    set_start_point(&project_id);
+    set_end_point(&project_id);
 
     assert!(
         is_stale(&project_id, &token),
@@ -114,9 +114,9 @@ fn test_first_staleness_occurrence_wins() {
     let stale_older_then = Utc::now();
 
     // A second, independent staleness trigger (a full plan re-PATCH isn't
-    // one — see `patch::test_patch_plan` — so reuse start_point, which is
+    // one — see `patch::test_patch_plan` — so reuse the end point, which is
     // itself idempotent-safe to call twice).
-    set_start_point(&project_id);
+    set_end_point(&project_id);
 
     assert!(is_stale(&project_id, &token), "plan should still be stale");
 
@@ -148,16 +148,16 @@ fn test_first_staleness_occurrence_wins() {
 /// Uses the generic (team-less) plan fixture on purpose, to show the
 /// staleness here really is unconditional.
 #[test]
-fn test_start_point_change_marks_plan_stale_unconditionally() {
+fn test_end_point_change_marks_plan_stale_unconditionally() {
     let project_id = create_project();
     let (token, _) = get_user_1();
     patch_plan(&project_id, &token);
 
     assert!(!is_stale(&project_id, &token), "plan should start fresh");
-    set_start_point(&project_id);
+    set_end_point(&project_id);
     assert!(
         is_stale(&project_id, &token),
-        "setting the start point should mark the plan stale, regardless of which teams it references"
+        "setting the end point should mark the plan stale, regardless of which teams it references"
     );
 }
 

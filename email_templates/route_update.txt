@@ -1,9 +1,13 @@
 {{heading_prefix}} {{project_name}}
 
 {{intro_prefix}} {{team_name}}{{intro_suffix}}
-
+{{#if is_update}}
+{{update_note}}
+{{/if}}
 {{#each stops}}{{order}}. {{course_name}}, {{course_time}}{{time_suffix}}
-   {{#if is_host}}{{role_host_label}}{{/if}}{{#if is_guest}}{{role_guest_label}}{{/if}}: {{host_team_name}}, {{address_text}}
+   {{#if is_host}}{{role_host_label}}{{/if}}{{#if is_guest}}{{role_guest_label}}{{/if}}
 {{/each}}{{#if has_no_stops}}{{no_stops_text}}
 {{/if}}
+{{address_note}}
+
 {{button_label}}: {{deeplink_url}}

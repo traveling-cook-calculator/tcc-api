@@ -42,6 +42,18 @@ pub struct TeamCreateDTO {
     pub members: Option<u32>,
     #[validate(length(max = 500, message = "must be at most 500 characters"))]
     pub diets: Option<String>,
+    /// Name of the main contact person (a first name is enough). Empty: the team name is used.
+    #[validate(length(max = 200, message = "must be at most 200 characters"))]
+    #[serde(default)]
+    pub contact_name: Option<String>,
+    /// Version of the consent text the guest agreed to for the dietary information (Art. 9 Abs.
+    /// 2 lit. a GDPR). Needed whenever `diets` is set; the server stores it with the time.
+    #[validate(length(max = 40, message = "must be at most 40 characters"))]
+    #[serde(default)]
+    pub diets_consent_version: Option<String>,
+    /// The guest confirms the age condition of the event (if the organiser set one).
+    #[serde(default)]
+    pub adult_confirmed: bool,
     /// Honeypot: a field that is invisible on the registration page. Only bots fill it.
     #[serde(default)]
     pub website: Option<String>,
@@ -69,6 +81,15 @@ impl TeamCreateDTO {
             email_verified_at: None,
             verification_resend_count: 0,
             last_route_hash: None,
+            diets_consent_at: None,
+            diets_consent_version: self.diets_consent_version.clone(),
+            adult_confirmed_at: self.adult_confirmed.then_some(*time),
+            contact_name: self
+                .contact_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|n| !n.is_empty())
+                .map(str::to_owned),
         }
     }
 
@@ -110,6 +131,14 @@ pub struct TeamUpdateDTO {
     pub members: Option<u32>,
     #[validate(length(max = 500, message = "must be at most 500 characters"))]
     pub diets: Option<String>,
+    #[validate(length(max = 200, message = "must be at most 200 characters"))]
+    #[serde(default)]
+    pub contact_name: Option<String>,
+    /// See `TeamCreateDTO::diets_consent_version`. Sent by a guest when he or she sets or changes
+    /// the dietary information; the organiser's own edits need no consent record.
+    #[validate(length(max = 40, message = "must be at most 40 characters"))]
+    #[serde(default)]
+    pub diets_consent_version: Option<String>,
     /// Set by the organiser only. A guest does not send it, and if it does it is ignored: a
     /// guest can never choose the status of a team.
     #[serde(default)]
@@ -148,6 +177,15 @@ impl TeamUpdateDTO {
             email_verified_at: None,
             verification_resend_count: 0,
             last_route_hash: None,
+            diets_consent_at: None,
+            diets_consent_version: self.diets_consent_version.clone(),
+            adult_confirmed_at: None,
+            contact_name: self
+                .contact_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|n| !n.is_empty())
+                .map(str::to_owned),
         }
     }
 }
@@ -173,7 +211,12 @@ pub(super) async fn create_team(
         ));
     }
     // A bot that filled the honeypot gets the answer of a success, but nothing is created.
-    if user_id.is_none() && payload.website.as_deref().is_some_and(|v| !v.trim().is_empty()) {
+    if user_id.is_none()
+        && payload
+            .website
+            .as_deref()
+            .is_some_and(|v| !v.trim().is_empty())
+    {
         tracing::warn!(project.id = %project_id, "registration rejected: honeypot filled");
         return Ok(());
     }

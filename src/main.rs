@@ -40,7 +40,7 @@ use tracing::{error, info, warn};
 use crate::{
     api::{
         DesignLimits,
-        auth::{ACCESS_TOKEN_HEADER, AuthState},
+        auth::{ACCESS_TOKEN_HEADER, AuthState, PERSON_TOKEN_HEADER},
     },
     config::Config,
     infrastructure::{Database, db::PoolSettings},
@@ -364,6 +364,7 @@ async fn main() {
             IF_MATCH,
             IF_NONE_MATCH,
             HeaderName::from_static(ACCESS_TOKEN_HEADER),
+            HeaderName::from_static(PERSON_TOKEN_HEADER),
             HeaderName::from_static("traceparent"),
             HeaderName::from_static("tracestate"),
             HeaderName::from_static("uber-trace-id"),

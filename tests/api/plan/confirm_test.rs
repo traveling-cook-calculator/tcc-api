@@ -4,7 +4,7 @@ use uuid::Uuid;
 use crate::{
     auth::{get_user_1, get_user_2},
     create_project, get_client,
-    plan::{get_test::execute_get, patch_test::patch_plan, set_start_point},
+    plan::{get_test::execute_get, patch_test::patch_plan, set_end_point},
 };
 
 /// "Given the admin calls POST .../plan/confirm, then stale_since is
@@ -20,13 +20,13 @@ fn test_confirm_plan_clears_staleness_and_keeps_data() {
         .json()
         .expect("Failed to parse JSON");
 
-    set_start_point(&project_id);
+    set_end_point(&project_id);
 
     let res = execute_get(&project_id, &token);
     let staled: serde_json::Value = res.json().expect("Failed to parse JSON");
     assert!(
         staled.get("stale_since").is_some_and(|v| !v.is_null()),
-        "plan should be stale after the start point changed"
+        "plan should be stale after the end point changed"
     );
 
     let res = execute_confirm(&project_id, &token);
@@ -74,10 +74,7 @@ fn test_confirm_plan_wrong_user() {
 fn execute_confirm(project_id: &Uuid, token: &str) -> reqwest::blocking::Response {
     let (client, base_url) = get_client();
     client
-        .post(format!(
-            "{}/project/{}/plan/confirm",
-            base_url, project_id
-        ))
+        .post(format!("{}/project/{}/plan/confirm", base_url, project_id))
         .header("authorization", format!("Bearer {}", token))
         .header("x-forwarded-for", "127.0.0.1")
         .send()

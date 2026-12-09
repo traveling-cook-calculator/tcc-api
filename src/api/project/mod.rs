@@ -1,4 +1,8 @@
-use axum::{Router, middleware::from_fn_with_state, routing::{get, post}};
+use axum::{
+    Router,
+    middleware::from_fn_with_state,
+    routing::{get, post},
+};
 
 use crate::{
     AppState,
@@ -38,24 +42,6 @@ pub fn routes(app_state: AppState) -> Router<AppState> {
                     require_permission(USER_ROLE),
                 ))
                 .patch(project::patch_project_meta)
-                .layer(from_fn_with_state(
-                    app_state.clone(),
-                    require_permission(USER_ROLE),
-                )),
-        )
-        .route(
-            "/project/{project_id}/start_point",
-            get(get::get_start_point)
-                .layer(from_fn_with_state(
-                    app_state.clone(),
-                    require_permission(USER_ROLE),
-                ))
-                .patch(project::patch_start_point)
-                .layer(from_fn_with_state(
-                    app_state.clone(),
-                    require_permission(USER_ROLE),
-                ))
-                .delete(project::delete_start_point)
                 .layer(from_fn_with_state(
                     app_state.clone(),
                     require_permission(USER_ROLE),

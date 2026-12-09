@@ -28,6 +28,8 @@ pub async fn get_by_id(
 /// What the public pages (share link and team link) may know about a project.
 pub struct PublicShare {
     pub project_name: String,
+    /// The day of the event (the project's `occur`).
+    pub event_date: chrono::DateTime<chrono::Utc>,
     pub config: ShareTeamConfig,
     /// `max_teams` is reached (canceled teams do not count). Only the fact is public, not the
     /// number of registrations.
@@ -58,6 +60,7 @@ pub async fn get_public(db: &Database, project_id: &Uuid) -> Result<PublicShare,
     let plan_published = DesignRepository.has_active(&mut *conn, project_id).await?;
     Ok(PublicShare {
         project_name: project.name,
+        event_date: project.occur,
         config,
         registration_full,
         plan_published,

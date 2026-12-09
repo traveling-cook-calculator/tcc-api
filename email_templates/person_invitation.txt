@@ -1,0 +1,12 @@
+{{heading_prefix}} {{project_name}}
+
+{{greeting_prefix}} {{person_name}}, {{intro}} {{team_name}} {{intro_middle}}
+
+{{manage_text}}
+{{manage_button}}: {{deeplink_url}}
+
+{{keep_note}}
+
+{{organizer_note}} {{organizer_name}} ({{organizer_email}}). {{organizer_note_end}}
+
+{{ignore_note}}

@@ -2,7 +2,7 @@ use sqlx::prelude::FromRow;
 use uuid::Uuid;
 
 use crate::{
-    domain::team::{RequiredField, ShareTeamConfig},
+    domain::team::{RequiredField, ShareLanguage, ShareTeamConfig},
     error::AppError,
 };
 
@@ -37,10 +37,35 @@ impl RequiredFieldEntity {
     }
 }
 
+/// The database enum `share_language`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::Type)]
+#[sqlx(type_name = "share_language", rename_all = "snake_case")]
+enum ShareLanguageEntity {
+    De,
+    En,
+}
+
+impl ShareLanguageEntity {
+    fn from_domain(language: ShareLanguage) -> Self {
+        match language {
+            ShareLanguage::De => Self::De,
+            ShareLanguage::En => Self::En,
+        }
+    }
+
+    fn to_domain(self) -> ShareLanguage {
+        match self {
+            Self::De => ShareLanguage::De,
+            Self::En => ShareLanguage::En,
+        }
+    }
+}
+
 #[derive(Debug, Clone, FromRow)]
 struct ShareTeamConfigEntity {
     created: chrono::DateTime<chrono::Utc>,
     invite_text: String,
+    default_language: ShareLanguageEntity,
     require_email_verification: bool,
     default_needs_check: bool,
     allowed_fields: Option<Vec<Option<RequiredFieldEntity>>>,
@@ -52,6 +77,10 @@ struct ShareTeamConfigEntity {
     notify_admin_on_review: bool,
     notify_admin_on_create: bool,
     notify_admin_on_cancel: bool,
+    organizer_name: String,
+    organizer_email: String,
+    organizer_address: Option<String>,
+    require_adult: bool,
 }
 
 fn fields_to_domain(fields: &Option<Vec<Option<RequiredFieldEntity>>>) -> Vec<RequiredField> {
@@ -71,6 +100,7 @@ impl ShareTeamConfigEntity {
         ShareTeamConfigEntity {
             created: share.created,
             invite_text: share.invite_text.clone(),
+            default_language: ShareLanguageEntity::from_domain(share.default_language),
             require_email_verification: share.require_email_verification,
             default_needs_check: share.default_needs_check,
             allowed_fields: Some(
@@ -100,6 +130,10 @@ impl ShareTeamConfigEntity {
             notify_admin_on_review: share.notify_admin_on_review,
             notify_admin_on_create: share.notify_admin_on_create,
             notify_admin_on_cancel: share.notify_admin_on_cancel,
+            organizer_name: share.organizer_name.clone(),
+            organizer_email: share.organizer_email.clone(),
+            organizer_address: share.organizer_address.clone(),
+            require_adult: share.require_adult,
         }
     }
 
@@ -107,6 +141,7 @@ impl ShareTeamConfigEntity {
         ShareTeamConfig {
             created: self.created,
             invite_text: self.invite_text.clone(),
+            default_language: self.default_language.to_domain(),
             require_email_verification: self.require_email_verification,
             default_needs_check: self.default_needs_check,
             // Rows from before `allowed_fields` existed: what was required was what was shown.
@@ -122,6 +157,10 @@ impl ShareTeamConfigEntity {
             notify_admin_on_review: self.notify_admin_on_review,
             notify_admin_on_create: self.notify_admin_on_create,
             notify_admin_on_cancel: self.notify_admin_on_cancel,
+            organizer_name: self.organizer_name.clone(),
+            organizer_email: self.organizer_email.clone(),
+            organizer_address: self.organizer_address.clone(),
+            require_adult: self.require_adult,
         }
     }
 }
@@ -145,8 +184,10 @@ impl ShareRepository {
                 (id, created, invite_text, require_email_verification, default_needs_check,
                  required_fields, max_teams, registration_deadline, edit_deadline,
                  review_trigger_fields, notify_admin_on_review, notify_admin_on_create, notify_admin_on_cancel,
-                 allowed_fields)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+                 allowed_fields, default_language,
+                 organizer_name, organizer_email, organizer_address, require_adult)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15,
+                     $16, $17, $18, $19)
              ON CONFLICT (id) DO UPDATE SET
                 created = EXCLUDED.created,
                 invite_text = EXCLUDED.invite_text,
@@ -160,7 +201,12 @@ impl ShareRepository {
                 notify_admin_on_review = EXCLUDED.notify_admin_on_review,
                 notify_admin_on_create = EXCLUDED.notify_admin_on_create,
                 notify_admin_on_cancel = EXCLUDED.notify_admin_on_cancel,
-                allowed_fields = EXCLUDED.allowed_fields",
+                allowed_fields = EXCLUDED.allowed_fields,
+                default_language = EXCLUDED.default_language,
+                organizer_name = EXCLUDED.organizer_name,
+                organizer_email = EXCLUDED.organizer_email,
+                organizer_address = EXCLUDED.organizer_address,
+                require_adult = EXCLUDED.require_adult",
         )
         .bind(project_id)
         .bind(share.created)
@@ -176,6 +222,11 @@ impl ShareRepository {
         .bind(share.notify_admin_on_create)
         .bind(share.notify_admin_on_cancel)
         .bind(&share.allowed_fields)
+        .bind(share.default_language)
+        .bind(&share.organizer_name)
+        .bind(&share.organizer_email)
+        .bind(&share.organizer_address)
+        .bind(share.require_adult)
         .execute(executor)
         .await
         .map_err(AppError::from)?;
@@ -196,7 +247,8 @@ impl ShareRepository {
             "SELECT id, created, invite_text, require_email_verification, default_needs_check,
             required_fields, max_teams, registration_deadline, edit_deadline,
             review_trigger_fields, notify_admin_on_review, notify_admin_on_create, notify_admin_on_cancel,
-            allowed_fields
+            allowed_fields, default_language,
+            organizer_name, organizer_email, organizer_address, require_adult
             FROM share WHERE id = $1",
         )
         .bind(id_filter)

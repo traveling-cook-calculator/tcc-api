@@ -1,5 +1,8 @@
 # Datenschutz (DSGVO / BDSG)
 
+> Stand 2026-11-27. Ergänzend: `legal/` (Verzeichnis, TOM, Löschkonzept, Datenpannen, DSFA-Schwellwert,
+> Dienstleister, Go-Live-Checkliste, offene Punkte).
+
 > **Hinweis:** Dieses Dokument beschreibt, was die Software technisch tut und
 > welche rechtlichen Punkte sich daraus für den Betrieb ergeben. Es ist keine
 > Rechtsberatung. Die mit **[Entscheidung]** markierten Punkte müssen vom
@@ -11,6 +14,9 @@
 | Daten | Wo | Wer | Personenbezug |
 |---|---|---|---|
 | Teamname, Mitgliederzahl | `team` | Teilnehmer | ja (Gruppe, oft Klarnamen) |
+| Personen eines Teams: Name, E-Mail, Telefon, Ernährungsangaben; Hauptperson (`is_primary`) und Mitglieder mit eigenem Schlüssel | `person` | Hauptperson (Kontaktdaten), die Person selbst (Ernährung mit eigener Einwilligung) | ja (Gesundheitsdaten Art. 9) |
+| Nachweis der Einwilligung in `diets` je Person (Zeitpunkt, Textversion) und Bestätigung „18+“ des Teams (Zeitpunkt) | `person.diets_consent_*`, `team.adult_confirmed_at` | System | ja (Nachweis) |
+| Annahme der Nutzungsbedingungen (Version, Zeitpunkt) | `account_terms` | Organisator | pseudonym |
 | **Wohnadresse** + Koordinaten | `address` | Teilnehmer | ja, hoch (Gastgeber-Adresse) |
 | E-Mail, Telefon | `team` | Teilnehmer | ja |
 | **Ernährungshinweise (`diets`)** | `team` | Teilnehmer | ja, **kann Art. 9 DSGVO sein** (siehe 3.) |
@@ -18,7 +24,7 @@
 | Zugangs-Token eines Teams | `team.access_token` | System | Zugangsdaten |
 | Keycloak-`sub` des Organisators, Projekte | `project.user_id` | Organisator | pseudonym |
 | Admin-Benachrichtigungsadresse | `project.admin_notification_email` | Organisator | ja |
-| Änderungsprotokoll (alt/neu) | `team_audit_log` | beide | ja (enthält die Werte) |
+| Änderungsprotokoll (alt/neu) | `team_audit_log` | beide | ja (enthält die Werte außer `diets`; wird bei Absage/Löschung anonymisiert) |
 | Mail-Warteschlange (Empfänger, Token) | `email_outbox` | System | ja |
 | Zugriffsprotokolle (IP) | Ingress / Proxy | Besucher | ja (IP-Adresse) |
 
@@ -27,19 +33,16 @@ Metriken. Die IP kennt nur der Proxy davor (siehe 8.).
 
 ## 2. Rollen und Verträge
 
-**[Entscheidung] Wer ist Verantwortlicher?** Zwei übliche Konstellationen:
-
-* *Der Betreiber der Plattform entscheidet über Zwecke und Mittel* (er bietet
-  „Cook & Run" als Dienst an): Betreiber = Verantwortlicher, Teilnehmer und
-  Organisatoren sind Betroffene. Dann braucht er Datenschutzerklärung,
-  Rechtsgrundlagen und Verzeichnis (Art. 13, 6, 30).
-* *Jeder Organisator ist Verantwortlicher für seine Veranstaltung*, der
-  Betreiber ist sein Auftragsverarbeiter (Art. 28): dann braucht jeder
-  Organisator einen **Auftragsverarbeitungsvertrag**, und das System muss
-  Weisungen (Export, Löschung) umsetzen. Die Endpunkte aus Abschnitt 6 sind dafür
-  da. Rein private Organisatoren fallen unter Umständen unter die
-  Haushaltsausnahme (Art. 2 Abs. 2 c), der Betreiber bleibt dann trotzdem
-  Verantwortlicher für die Plattform.
+**[Entschieden, Stand 2026-11-27] Rollen:** Der **Organisator** ist Verantwortlicher für die
+Daten seiner Teilnehmenden; der **Betreiber** verarbeitet sie als **Auftragsverarbeiter**
+(Art. 28) und ist **selbst Verantwortlicher** für die Konten der Organisatoren, die Logs und die
+Sicherheit. Der AV-Vertrag steht in den Nutzungsbedingungen
+(`tcc-client/src/side/legal/terms.rs`, Abschnitt 4); die Annahme wird mit Version und Zeitpunkt in
+`account_terms` gespeichert und ist vor dem ersten Cloud-Projekt Pflicht (`POST /project` liefert
+sonst `403`). Die Anmeldeseite nennt den Veranstalter (`organizer_name`, `organizer_email`,
+Anschrift optional), damit Art. 13 Abs. 1 lit. a DSGVO erfüllt ist. Rein private Organisatoren
+fallen unter Umständen unter die Haushaltsausnahme (Art. 2 Abs. 2 lit. c); der Betreiber bleibt
+dann Verantwortlicher für die Plattform. **Anwaltlich bestätigen lassen** (siehe `legal/OFFENE_PUNKTE.md`).
 
 **Auftragsverarbeiter des Betreibers (Art. 28), je mit AV-Vertrag:**
 Hosting/Cloud, Datenbank (falls verwaltet), Keycloak-Betrieb (falls extern),
@@ -85,7 +88,7 @@ Backup-Anbieter. Bei Anbietern außerhalb der EU/des EWR: Drittlandübermittlung
 | Auftragsverarbeitung (Art. 28), Drittland (Art. 44 ff.) | Verträge, [Entscheidung] |
 | Löschung nach Zweckfortfall (Art. 5 Abs. 1 e, 17) | **umgesetzt**, Abschnitt 5 |
 | Auskunft/Übertragbarkeit (Art. 15, 20) | **umgesetzt**: `GET /me/export`; Teilnehmer: `GET .../team/{id}` |
-| Löschung auf Verlangen (Art. 17) | **umgesetzt**: `DELETE /me?confirm=true` (Organisator); Teilnehmer: Absage löscht Adresse, Ernährungshinweise und Personenzahl sofort, die übrigen Kontaktdaten löscht der Organisator mit „Absage bestätigen“ (`DELETE .../team/{id}`) bzw. die Aufbewahrungsfrist. Ein eigener Lösch-Button für Teilnehmer ist **bewusst nicht** vorhanden (Entscheidung des Betreibers: Kontaktdaten bleiben bis zur Bestätigung zur weiteren Bearbeitung nötig, Art. 17 Abs. 3 lit. b/e) |
+| Löschung auf Verlangen (Art. 17) | **umgesetzt**: `DELETE /me?confirm=true` (Organisator); Teilnehmer: **Absage = Löschung** (`POST .../cancel`, jederzeit, auch nach der Bearbeitungsfrist): Adresse, Mail, Telefon, Personenzahl, Ernährungsangaben samt Einwilligungsnachweis, Altersbestätigung, Verifizierungsstand und Konto-Zuordnung werden sofort gelöscht, ausstehende Mails des Teams entfernt, frühere Audit-Einträge anonymisiert. Dem Organisator bleiben Teamname, seine Notizen und der Hinweis auf die Absage |
 | Berichtigung (Art. 16) | vorhanden (`PATCH .../team/{id}`) |
 | Sicherheit der Verarbeitung (Art. 32) | Abschnitt 7 |
 | Datenschutz durch Voreinstellung (Art. 25) | Produktionsmodus startet nur mit expliziter Konfiguration; Pflichtfelder wählbar; keine IPs in der App |
@@ -197,8 +200,8 @@ Projektfrist nicht kürzer als die Teilnehmerfrist.
 |---|---|---|
 | Auskunft / Übertragbarkeit | `GET /project/{p}/team/{t}` (Header `x-access-token`) | `GET /me/export`: alle Projekte, Teams, Notizen, Änderungsprotokoll, Plan; **ohne** Zugangs-Token |
 | Berichtigung | `PATCH /project/{p}/team/{t}` | im selben Projekt |
-| Löschung | Absage (`POST .../cancel`): Adresse, Ernährungshinweise, Personenzahl sofort gelöscht; Name, Mail, Telefon, Grund bleiben bis der Organisator die Absage bestätigt (löscht das Team) oder die Aufbewahrungsfrist endet. Anfragen nach Art. 17 gehen an den Organisator | `DELETE /me?confirm=true`: alle Projekte; wiederholbar; `DELETE .../team/{id}` für einzelne Teams |
-| Einschränkung | Absage (`.../cancel`): Status ändern, nicht mehr benötigte Daten sofort löschen, Kontaktdaten bleiben bis zur Bestätigung durch den Organisator | |
+| Löschung | Absage (`POST .../cancel`): löscht alle personenbezogenen Daten sofort (siehe Abschnitt 4); der Organisator behält Teamname, Notizen und den Hinweis auf die Absage. Ernährungsangaben einzeln: `PATCH`/Update mit leerem `diets` (auch nach der Frist). Anfragen nach Art. 17 gehen an den Organisator | `DELETE /me?confirm=true`: alle Projekte; wiederholbar; `DELETE .../team/{id}` für einzelne Teams |
+| Einschränkung | Absage (`.../cancel`) sperrt das Team und löscht die Daten; eine Einschränkung ohne Löschung ist nicht vorgesehen (Anfrage an den Organisator) | |
 | Widerspruch | gegenüber dem Verantwortlichen | |
 
 Die Teilnehmer erhalten ihren Zugangs-Token in der Einladungsmail. Wer ihn

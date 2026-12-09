@@ -203,18 +203,6 @@ pub(super) async fn get_project_meta(
 }
 
 #[tracing::instrument(skip(claims, state))]
-pub(super) async fn get_start_point(
-    Extension(claims): Extension<Claims>,
-    State(mut state): State<AppState>,
-    Path(project_id): Path<Uuid>,
-) -> Result<PointDTO, AppError> {
-    match project::get_project_start_point(&mut state.db, &project_id, &claims.sub).await? {
-        Some(p) => Ok(PointDTO::from_domain(p)),
-        None => Err(AppError::start_point_not_found(project_id)),
-    }
-}
-
-#[tracing::instrument(skip(claims, state))]
 pub(super) async fn get_end_point(
     Extension(claims): Extension<Claims>,
     State(mut state): State<AppState>,

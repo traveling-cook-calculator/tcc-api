@@ -19,10 +19,26 @@ use crate::{
 
 use super::get::PointDTO;
 
+/// The event date decides when the participant data is deleted (see the retention job). A date
+/// far in the future would keep it indefinitely, so it is limited to 12 months ahead.
+fn validate_occur(occur: &DateTime<Utc>) -> Result<(), validator::ValidationError> {
+    use chrono::Datelike;
+    if *occur > Utc::now() + TimeDelta::days(366) {
+        return Err(validator::ValidationError::new("occur_too_far_ahead")
+            .with_message("must not be more than 12 months in the future".into()));
+    }
+    if occur.year() < 2024 {
+        return Err(validator::ValidationError::new("occur_too_old")
+            .with_message("must not be before the year 2024".into()));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Deserialize, Validate)]
 pub struct UpdateMetaRequestDTO {
     #[validate(length(min = 1, max = 200, message = "must be between 1 and 200 characters"))]
     pub name: String,
+    #[validate(custom(function = "validate_occur"))]
     pub occur: DateTime<Utc>,
     #[validate(email(message = "must be a valid email address"))]
     pub admin_notification_email: String,
@@ -107,22 +123,6 @@ pub(super) async fn patch_project_meta(
 }
 
 #[tracing::instrument(skip(claims, state, payload))]
-pub(super) async fn patch_start_point(
-    Extension(claims): Extension<Claims>,
-    State(mut state): State<AppState>,
-    Path(project_id): Path<Uuid>,
-    ValidatedJson(payload): ValidatedJson<PointDTO>,
-) -> Result<(), AppError> {
-    project::set_project_start_point(
-        &mut state.db,
-        &project_id,
-        &claims.sub,
-        &payload.to_domain(),
-    )
-    .await
-}
-
-#[tracing::instrument(skip(claims, state, payload))]
 pub(super) async fn patch_end_point(
     Extension(claims): Extension<Claims>,
     State(mut state): State<AppState>,
@@ -136,15 +136,6 @@ pub(super) async fn patch_end_point(
         &payload.to_domain(),
     )
     .await
-}
-
-#[tracing::instrument(skip(claims, state))]
-pub(super) async fn delete_start_point(
-    Extension(claims): Extension<Claims>,
-    State(mut state): State<AppState>,
-    Path(project_id): Path<Uuid>,
-) -> Result<(), AppError> {
-    project::delete_project_start_point(&mut state.db, &project_id, &claims.sub).await
 }
 
 #[tracing::instrument(skip(claims, state))]

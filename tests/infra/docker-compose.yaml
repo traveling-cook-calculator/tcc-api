@@ -69,10 +69,13 @@ services:
           "CMD-SHELL",
           "exec 3<>/dev/tcp/127.0.0.1/9000 && echo -e 'GET /health/ready HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' >&3 && cat <&3 | grep -q '200 OK'",
         ]
+      # The first start imports the realm into an empty database; on a slow machine that takes
+      # well over a minute. A failed check inside `start_period` does not count, so the others
+      # (auth-proxy, api) wait for Keycloak instead of failing with "unhealthy".
       interval: 10s
       timeout: 5s
-      retries: 3
-      start_period: 10s
+      retries: 20
+      start_period: 120s
 
   # SMTP catcher for the email-notification tests (tests/api/email/*).
   # The app under test is configured (see ci-cd.yml / local env) to send

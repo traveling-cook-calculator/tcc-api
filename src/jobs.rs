@@ -145,6 +145,7 @@ pub fn spawn_all(
     tracing::info!(
         retention.dry_run = policy.dry_run,
         retention.participant_data_days = policy.participant_data_days,
+        retention.participant_max_age_days = policy.participant_max_age_days,
         retention.project_days = policy.project_days,
         retention.canceled_team_days = policy.canceled_team_days,
         "Retention job enabled"

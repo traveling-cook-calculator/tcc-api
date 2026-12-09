@@ -13,6 +13,7 @@ mod course;
 mod design;
 mod health;
 mod note;
+mod person;
 mod plan;
 mod project;
 mod sharing;
@@ -48,6 +49,7 @@ pub fn get_routes(app_state: AppState) -> Router<AppState> {
         .merge(project::routes(app_state.clone()))
         .merge(course::routes(app_state.clone()))
         .merge(team::routes(app_state.clone()))
+        .merge(person::routes(app_state.clone()))
         .merge(note::routes(app_state.clone()))
         .merge(sharing::routes(app_state.clone()))
         .merge(plan::routes(app_state.clone()))

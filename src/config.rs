@@ -349,6 +349,10 @@ impl Config {
             "RETENTION_PARTICIPANT_DATA_DAYS",
             retention.participant_data_days,
         );
+        retention.participant_max_age_days = r.number(
+            "RETENTION_PARTICIPANT_MAX_AGE_DAYS",
+            retention.participant_max_age_days,
+        );
         retention.canceled_team_days =
             r.number("RETENTION_CANCELED_TEAM_DAYS", retention.canceled_team_days);
         retention.project_days = r.number("RETENTION_PROJECT_DAYS", retention.project_days);

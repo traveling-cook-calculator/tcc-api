@@ -5,6 +5,7 @@ pub mod design;
 pub mod design_image;
 pub mod mail;
 pub mod note;
+pub mod person;
 pub mod plan;
 pub mod project;
 pub mod retention;

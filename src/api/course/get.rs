@@ -9,7 +9,6 @@ use uuid::Uuid;
 
 use crate::{AppState, api::auth::Claims, application::course, domain::Course, error::AppError};
 
- 
 #[derive(Debug, Serialize)]
 pub struct CourseListDTO {
     pub data: Vec<CourseDTO>,

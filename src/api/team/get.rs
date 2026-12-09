@@ -105,6 +105,8 @@ pub struct TeamDTO {
     pub phone: Option<String>,
     pub members: Option<u32>,
     pub diets: Option<String>,
+    /// Name of the main contact person (the team name if none was given).
+    pub contact_name: Option<String>,
     pub created_by_user: Option<String>,
     pub created: DateTime<Utc>,
     pub edited: DateTime<Utc>,
@@ -127,6 +129,7 @@ impl TeamDTO {
             phone: team.phone,
             members: team.members,
             diets: team.diets,
+            contact_name: team.contact_name,
             created_by_user: team.created_by_user,
             created: team.created,
             edited: team.edited,
@@ -159,6 +162,8 @@ pub struct TeamSelfDTO {
     pub phone: Option<String>,
     pub members: Option<u32>,
     pub diets: Option<String>,
+    /// Name of the main contact person (the team name if none was given).
+    pub contact_name: Option<String>,
     pub created: DateTime<Utc>,
     pub edited: DateTime<Utc>,
     pub status: TeamStatusDTO,
@@ -182,6 +187,7 @@ impl TeamSelfDTO {
             phone: team.phone,
             members: team.members,
             diets: team.diets,
+            contact_name: team.contact_name,
             created: team.created,
             edited: team.edited,
             status: TeamStatusDTO::from_domain(team.status),

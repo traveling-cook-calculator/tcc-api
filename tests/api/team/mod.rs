@@ -6,6 +6,7 @@ use crate::{auth::get_user_1, create_project, team::post_test::create_team};
 mod delete_test;
 pub(crate) mod get_test;
 mod patch_test;
+mod person_primary_test;
 pub mod post_test;
 
 mod note;

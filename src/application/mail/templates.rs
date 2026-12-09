@@ -74,6 +74,11 @@ pub struct InvitationEmailContext {
     pub language: EmailLanguage,
     pub team_name: String,
     pub project_name: String,
+    /// Who is responsible for the event and the team's data, and where to ask about it.
+    #[serde(default)]
+    pub organizer_name: String,
+    #[serde(default)]
+    pub organizer_email: String,
     /// The team's own link (token only): manage the team. It cannot confirm the address.
     pub deeplink_url: String,
     /// The link that confirms the address (token AND secret). Only while the address is
@@ -81,6 +86,23 @@ pub struct InvitationEmailContext {
     #[serde(default)]
     pub verify_url: Option<String>,
     pub requires_verification: bool,
+}
+
+/// The mail to a member of a team (see `PersonInvitationMail`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PersonInvitationEmailContext {
+    #[serde(default)]
+    pub language: EmailLanguage,
+    pub person_name: String,
+    pub team_name: String,
+    pub project_name: String,
+    /// Who is responsible for the event and the data, and where to ask about it.
+    #[serde(default)]
+    pub organizer_name: String,
+    #[serde(default)]
+    pub organizer_email: String,
+    /// The member's own link (own key): see and change the own details, delete them.
+    pub deeplink_url: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -92,8 +114,6 @@ pub struct RouteStopEmailContext {
     /// the engine does not support equality checks (see module documentation above).
     pub is_host: bool,
     pub is_guest: bool,
-    pub host_team_name: String,
-    pub address_text: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -103,6 +123,9 @@ pub struct RouteUpdateEmailContext {
     pub team_name: String,
     pub project_name: String,
     pub deeplink_url: String,
+    /// An earlier route mail went to this team: subject and text say that this is an update.
+    #[serde(default)]
+    pub is_update: bool,
     pub stops: Vec<RouteStopEmailContext>,
     /// The engine has no "else": a flag for the empty case.
     #[serde(default)]
@@ -350,6 +373,7 @@ fn base_name(email_type: EmailType) -> &'static str {
         EmailType::Invitation => "invitation",
         EmailType::RouteUpdate => "route_update",
         EmailType::AdminNotification => "admin_notification",
+        EmailType::PersonInvitation => "person_invitation",
     }
 }
 
@@ -399,6 +423,7 @@ impl EmailTemplates {
             EmailType::Invitation,
             EmailType::RouteUpdate,
             EmailType::AdminNotification,
+            EmailType::PersonInvitation,
         ];
 
         let mut templates = HashMap::new();
@@ -506,10 +531,14 @@ mod tests {
 
         let invitation = serde_json::to_value(InvitationEmailContext {
             language: EmailLanguage::De,
+            organizer_name: "Veranstalter <b>Org</b>".into(),
+            organizer_email: "org@example.org".into(),
             team_name: "Die <b>Köche</b>".into(),
             project_name: "Cook & Run".into(),
             deeplink_url: "https://app.example.org/project/p/team/t#token=abc".into(),
-            verify_url: Some("https://app.example.org/project/p/team/t#token=abc&verify=sec".into()),
+            verify_url: Some(
+                "https://app.example.org/project/p/team/t#token=abc&verify=sec".into(),
+            ),
             requires_verification: true,
         })
         .unwrap();
@@ -529,6 +558,7 @@ mod tests {
             project_name: "P".into(),
             deeplink_url: "https://x/y#token=z".into(),
             has_no_stops: false,
+            is_update: false,
             stops: vec![
                 RouteStopEmailContext {
                     order: 1,
@@ -536,8 +566,6 @@ mod tests {
                     course_time: "18:00".into(),
                     is_host: true,
                     is_guest: false,
-                    host_team_name: "Me".into(),
-                    address_text: "Street 1".into(),
                 },
                 RouteStopEmailContext {
                     order: 2,
@@ -545,15 +573,15 @@ mod tests {
                     course_time: "20:00".into(),
                     is_host: false,
                     is_guest: true,
-                    host_team_name: "Them".into(),
-                    address_text: "Street 2".into(),
                 },
             ],
         })
         .unwrap();
         let mail = templates.render(EmailType::RouteUpdate, &route).unwrap();
         assert!(mail.text_body.contains("Starter"));
-        assert!(mail.text_body.contains("Street 2"));
+        // the route mail carries times and roles, never the address of another team
+        assert!(mail.text_body.contains("18:00"));
+        assert!(!mail.text_body.contains("Street"));
 
         for kind in [
             AdminNotificationKind::Review,
@@ -598,7 +626,7 @@ mod tests {
     /// version with the same content, and nothing left over from the template.
     #[test]
     fn every_mail_carries_the_frame_the_law_and_accessibility_ask_for() {
-        use crate::application::mail::context::{insert_common, MailSettings};
+        use crate::application::mail::context::{MailSettings, insert_common};
         use crate::application::mail::theme::MailTheme;
 
         let settings = MailSettings {
@@ -611,6 +639,8 @@ mod tests {
         let invitation = |language, verify: Option<&str>| {
             let mut value = serde_json::to_value(InvitationEmailContext {
                 language,
+                organizer_name: "Veranstalterin".into(),
+                organizer_email: "org@example.org".into(),
                 team_name: "Die Köche".into(),
                 project_name: "Cook & Run 2026".into(),
                 deeplink_url: "https://app.example.org/project/p/team/t#token=abc".into(),
@@ -628,14 +658,13 @@ mod tests {
                 project_name: "Cook & Run 2026".into(),
                 deeplink_url: "https://app.example.org/project/p/team/t#token=abc".into(),
                 has_no_stops: false,
+                is_update: true,
                 stops: vec![RouteStopEmailContext {
                     order: 1,
                     course_name: "Vorspeise".into(),
                     course_time: "18:00".into(),
                     is_host: true,
                     is_guest: false,
-                    host_team_name: "Die Köche".into(),
-                    address_text: "Hauptstr. 1".into(),
                 }],
             })
             .unwrap();
@@ -656,8 +685,19 @@ mod tests {
         };
 
         let cases = [
-            (EmailType::Invitation, invitation(EmailLanguage::De, Some("https://app.example.org/project/p/team/t#token=abc&verify=sec")), "de"),
-            (EmailType::Invitation, invitation(EmailLanguage::En, None), "en"),
+            (
+                EmailType::Invitation,
+                invitation(
+                    EmailLanguage::De,
+                    Some("https://app.example.org/project/p/team/t#token=abc&verify=sec"),
+                ),
+                "de",
+            ),
+            (
+                EmailType::Invitation,
+                invitation(EmailLanguage::En, None),
+                "en",
+            ),
             (EmailType::RouteUpdate, route, "de"),
             (EmailType::AdminNotification, admin, "en"),
         ];
@@ -665,44 +705,110 @@ mod tests {
             let mail = templates.render(kind, &context).unwrap();
             let (html, text) = (&mail.html_body, &mail.text_body);
             let label = format!("{kind:?}/{lang}");
-            assert!(html.contains(&format!("<html lang=\"{lang}\"")), "{label}: language");
+            assert!(
+                html.contains(&format!("<html lang=\"{lang}\"")),
+                "{label}: language"
+            );
             for body in [html, text] {
-                assert!(body.contains("https://app.example.org/impressum"), "{label}: imprint");
-                assert!(body.contains("https://app.example.org/datenschutz"), "{label}: privacy");
-                assert!(body.contains("Max Muster, Musterstraße 1"), "{label}: operator");
-                assert!(!body.contains("{{") && !body.contains("}}"), "{label}: unfilled placeholder");
+                assert!(
+                    body.contains("https://app.example.org/impressum"),
+                    "{label}: imprint"
+                );
+                assert!(
+                    body.contains("https://app.example.org/datenschutz"),
+                    "{label}: privacy"
+                );
+                assert!(
+                    body.contains("Max Muster, Musterstraße 1"),
+                    "{label}: operator"
+                );
+                assert!(
+                    !body.contains("{{") && !body.contains("}}"),
+                    "{label}: unfilled placeholder"
+                );
             }
             // a plain-text alternative with the same links
             assert!(!text.contains('<'), "{label}: text has markup");
             // structure for assistive technology
             assert!(html.contains("<h1"), "{label}: heading");
             assert!(html.contains("<title>"), "{label}: title");
-            assert!(html.contains("role=\"presentation\""), "{label}: layout tables marked");
-            assert!(!html.contains("<img"), "{label}: no image the content depends on");
+            assert!(
+                html.contains("role=\"presentation\""),
+                "{label}: layout tables marked"
+            );
+            assert!(
+                !html.contains("<img"),
+                "{label}: no image the content depends on"
+            );
             // no link that only says "click here"
-            assert!(!html.to_lowercase().contains(">hier<") && !html.to_lowercase().contains(">here<"), "{label}");
+            assert!(
+                !html.to_lowercase().contains(">hier<") && !html.to_lowercase().contains(">here<"),
+                "{label}"
+            );
         }
 
         // the confirmation link is in the HTML and the text of the first mail, the plain team link
         // never carries the secret
         let mail = templates
-            .render(EmailType::Invitation, &invitation(EmailLanguage::De, Some("https://app.example.org/project/p/team/t#token=abc&verify=sec")))
+            .render(
+                EmailType::Invitation,
+                &invitation(
+                    EmailLanguage::De,
+                    Some("https://app.example.org/project/p/team/t#token=abc&verify=sec"),
+                ),
+            )
             .unwrap();
         assert!(mail.text_body.contains("#token=abc&verify=sec"));
         assert!(mail.html_body.contains("#token=abc&amp;verify=sec"));
-        let no_secret = templates.render(EmailType::Invitation, &invitation(EmailLanguage::De, None)).unwrap();
-        assert!(!no_secret.text_body.contains("verify=") && !no_secret.html_body.contains("verify="));
+        let no_secret = templates
+            .render(EmailType::Invitation, &invitation(EmailLanguage::De, None))
+            .unwrap();
+        assert!(
+            !no_secret.text_body.contains("verify=") && !no_secret.html_body.contains("verify=")
+        );
 
         // preview files for a visual check: MAIL_PREVIEW_DIR=/tmp/mails cargo test ...
         if let Ok(dir) = std::env::var("MAIL_PREVIEW_DIR") {
             std::fs::create_dir_all(&dir).unwrap();
-            for (name, kind, ctx) in [
-                ("invitation", EmailType::Invitation, invitation(EmailLanguage::De, Some("https://app.example.org/project/p/team/t#token=abc&verify=sec"))),
-            ] {
+            for (name, kind, ctx) in [(
+                "invitation",
+                EmailType::Invitation,
+                invitation(
+                    EmailLanguage::De,
+                    Some("https://app.example.org/project/p/team/t#token=abc&verify=sec"),
+                ),
+            )] {
                 let mail = templates.render(kind, &ctx).unwrap();
                 std::fs::write(format!("{dir}/{name}.html"), &mail.html_body).unwrap();
                 std::fs::write(format!("{dir}/{name}.txt"), &mail.text_body).unwrap();
             }
+        }
+    }
+
+    #[test]
+    fn the_member_mail_has_the_own_link_and_the_organiser_and_no_other_data() {
+        let templates =
+            EmailTemplates::load_from_dir(std::path::Path::new("email_templates")).unwrap();
+        for language in [EmailLanguage::De, EmailLanguage::En] {
+            let context = serde_json::to_value(PersonInvitationEmailContext {
+                language,
+                person_name: "Anna".into(),
+                team_name: "Die Köche".into(),
+                project_name: "Cook & Run".into(),
+                organizer_name: "Orga".into(),
+                organizer_email: "orga@example.org".into(),
+                deeplink_url: "https://app.example/project/p/team/t/person/x#token=abc".into(),
+            })
+            .unwrap();
+            let mail = templates
+                .render(EmailType::PersonInvitation, &context)
+                .unwrap();
+            for text in [&mail.text_body, &mail.html_body] {
+                assert!(text.contains("#token=abc"));
+                assert!(text.contains("Anna") && text.contains("Die Köche"));
+                assert!(text.contains("Orga") && text.contains("orga@example.org"));
+            }
+            assert!(mail.subject.contains("Cook & Run"));
         }
     }
 }

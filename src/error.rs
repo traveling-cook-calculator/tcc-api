@@ -74,9 +74,6 @@ pub enum AppError {
     #[error("Point with id {0} not found")]
     PointNotFound(Uuid),
 
-    #[error("Starting point for project {0} not found")]
-    StartPointNotFound(Uuid),
-
     #[error("Ending point for project {0} not found")]
     EndPointNotFound(Uuid),
 
@@ -183,6 +180,21 @@ pub enum AppError {
     #[error("Team has canceled its participation; no data is available")]
     TeamCanceledNoData,
 
+    /// No such person in that team, or the key does not fit. One answer for both, so the key
+    /// cannot be guessed from the difference.
+    #[error("Person not found")]
+    PersonNotFound,
+
+    /// An organiser has to accept the current terms of use (they contain the data processing
+    /// agreement) before he can create a project.
+    #[error("The terms of use have not been accepted")]
+    TermsNotAccepted,
+
+    /// The registration has not been admitted yet (in review, or the mail address is not
+    /// confirmed although the organiser requires it): the team gets no data of other teams.
+    #[error("Team has not been released yet; the plan is not available")]
+    TeamNotReleased,
+
     #[error(transparent)]
     JsonRejection(JsonRejection),
 
@@ -200,7 +212,6 @@ pub enum AppError {
 
     #[error("Missing required field: {0} for creating or updating team in project {1}")]
     MissingRequiredField(RequiredField, Uuid),
-
 
     #[error("Verification resend limit reached for team {0}")]
     VerificationResendLimitReached(Uuid),
@@ -305,11 +316,6 @@ impl AppError {
     pub fn point_not_found(point_id: Uuid) -> Self {
         tracing::warn!(point.id = %point_id, "Point not found");
         Self::PointNotFound(point_id)
-    }
-
-    pub fn start_point_not_found(project_id: Uuid) -> Self {
-        tracing::warn!(project.id = %project_id, "Starting point not found");
-        Self::StartPointNotFound(project_id)
     }
 
     pub fn end_point_not_found(project_id: Uuid) -> Self {
@@ -538,6 +544,20 @@ impl AppError {
         Self::TeamCanceledNoData
     }
 
+    pub fn person_not_found() -> Self {
+        Self::PersonNotFound
+    }
+
+    pub fn terms_not_accepted() -> Self {
+        tracing::warn!("Project creation without accepted terms of use");
+        Self::TermsNotAccepted
+    }
+
+    pub fn team_not_released() -> Self {
+        tracing::warn!("Team that is not released requested the plan");
+        Self::TeamNotReleased
+    }
+
     pub fn internal_error(error: anyhow::Error) -> Self {
         tracing::error!(error = %error, "An internal error occurred");
         Self::InternalError(error)
@@ -570,13 +590,13 @@ impl AppError {
             | Self::DesignImageNotFound(_)
             | Self::NoActiveDesign
             | Self::PointNotFound(_)
-            | Self::StartPointNotFound(_)
             | Self::EndPointNotFound(_)
             | Self::TeamNotFound(..)
             | Self::NoteNotFound(..)
             | Self::SharingConfigNotFound(..)
             | Self::ShareNotFound(_)
-            | Self::TeamNotFoundByToken => StatusCode::NOT_FOUND,
+            | Self::TeamNotFoundByToken
+            | Self::PersonNotFound => StatusCode::NOT_FOUND,
 
             // No free connection in time / database gone: the caller should
             // try again later. That is not an internal bug (500) but overload.
@@ -590,7 +610,9 @@ impl AppError {
 
             Self::Unauthorized(..) | Self::AuthorizationError(_) => StatusCode::UNAUTHORIZED,
 
-            Self::Forbidden(_) => StatusCode::FORBIDDEN,
+            Self::Forbidden(_) | Self::TeamNotReleased | Self::TermsNotAccepted => {
+                StatusCode::FORBIDDEN
+            }
 
             Self::UnprocessableEntity(_) => StatusCode::UNPROCESSABLE_ENTITY,
             Self::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,

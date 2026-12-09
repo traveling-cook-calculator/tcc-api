@@ -29,20 +29,15 @@ use tower_governor::{
 /// per second. (`GovernorConfigBuilder::per_second(n)` means "one request every n SECONDS",
 /// which is the opposite of what the configuration value says.)
 pub fn refill_period_for_rate(requests: u64, per: Duration) -> Duration {
-    per.div_f64(requests.max(1) as f64).max(Duration::from_millis(1))
+    per.div_f64(requests.max(1) as f64)
+        .max(Duration::from_millis(1))
 }
 
-pub type LimitConfig = Arc<
-    GovernorConfig<ClientIpExtractor, ::governor::middleware::StateInformationMiddleware>,
->;
+pub type LimitConfig =
+    Arc<GovernorConfig<ClientIpExtractor, ::governor::middleware::StateInformationMiddleware>>;
 
 /// One token bucket per client address: it refills at `requests` per `per` and holds `burst`.
-pub fn limit_config(
-    requests: u64,
-    per: Duration,
-    burst: u32,
-    trusted_hops: usize,
-) -> LimitConfig {
+pub fn limit_config(requests: u64, per: Duration, burst: u32, trusted_hops: usize) -> LimitConfig {
     Arc::new(
         GovernorConfigBuilder::default()
             .period(refill_period_for_rate(requests, per))
@@ -101,9 +96,10 @@ mod tests {
             Duration::from_secs(3)
         );
         // never zero (the governor refuses a zero period)
-        assert!(refill_period_for_rate(1_000_000, Duration::from_secs(1)) >= Duration::from_millis(1));
+        assert!(
+            refill_period_for_rate(1_000_000, Duration::from_secs(1)) >= Duration::from_millis(1)
+        );
     }
-
 
     fn ip(s: &str) -> IpAddr {
         s.parse().unwrap()

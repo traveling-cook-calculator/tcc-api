@@ -46,13 +46,7 @@ fn test_admin_notified_on_review_trigger() {
     let (team_id, access_token) = create_self_service_team_in(&project_id, false);
 
     let payload = team_update_payload_with_mail("triggered@run.de");
-    let res = execute_patch_dual_auth(
-        &project_id,
-        &team_id,
-        &payload,
-        None,
-        Some(&access_token),
-    );
+    let res = execute_patch_dual_auth(&project_id, &team_id, &payload, None, Some(&access_token));
     assert!(res.status().is_success(), "Response: {:#?}", res);
 
     let message = wait_for_message_to(&admin_email, 15);
@@ -88,13 +82,7 @@ fn test_admin_not_notified_when_toggle_off() {
     let (team_id, access_token) = create_self_service_team_in(&project_id, false);
 
     let payload = team_update_payload_with_mail("triggered-quietly@run.de");
-    let res = execute_patch_dual_auth(
-        &project_id,
-        &team_id,
-        &payload,
-        None,
-        Some(&access_token),
-    );
+    let res = execute_patch_dual_auth(&project_id, &team_id, &payload, None, Some(&access_token));
     assert!(res.status().is_success(), "Response: {:#?}", res);
 
     assert_no_message_to(&admin_email, 5);

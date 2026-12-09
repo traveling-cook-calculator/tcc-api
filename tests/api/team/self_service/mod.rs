@@ -1,6 +1,7 @@
 mod audit_log_test;
 mod cancel_test;
 mod dual_auth_test;
+mod token_isolation_test;
 mod verify_test;
 
 use serde_json::json;
@@ -130,15 +131,16 @@ pub fn execute_cancel(
     team_id: &Uuid,
     bearer: Option<&str>,
     access_token: Option<&str>,
-    reason: Option<&str>,
+    _reason: Option<&str>,
 ) -> reqwest::blocking::Response {
+    // Canceling takes no reason any more: it deletes the personal data, nothing is kept.
     let (client, base_url) = get_client();
     let mut request = client
         .post(format!(
             "{}/project/{}/team/{}/cancel",
             base_url, project_id, team_id
         ))
-        .json(&json!({ "reason": reason }));
+        .json(&json!({}));
     if let Some(t) = bearer {
         request = request.header("authorization", format!("Bearer {}", t));
     }

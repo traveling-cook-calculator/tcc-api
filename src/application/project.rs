@@ -9,7 +9,7 @@ use crate::{
         db::{
             EmailOutboxRepository, ProjectRepository, address::AddressRepository,
             audit_log::AuditLogRepository, plan::PlanRepository, point::PointRepository,
-            team::TeamRepository,
+            team::TeamRepository, terms::TermsRepository,
         },
     },
 };
@@ -53,6 +53,15 @@ pub const MAX_PROJECTS_PER_USER: u8 = u8::MAX;
 pub async fn create_project(db: &mut Database, data: ProjectMeta) -> Result<(), AppError> {
     let mut tx = db.pool.begin().await?;
 
+    // The terms of use contain the data processing agreement for the participant data the
+    // organiser will collect (Art. 28 GDPR): no project without them.
+    if !TermsRepository
+        .is_accepted(&mut *tx, &data.user_id, super::account::TERMS_VERSION)
+        .await?
+    {
+        return Err(AppError::terms_not_accepted());
+    }
+
     // Serialize concurrent creations of the same user. Without this lock two
     // transactions could both count 254 projects and both insert one more.
     // The lock is held until the transaction ends, so the count below always
@@ -93,7 +102,7 @@ pub async fn update_project_meta(
 ///
 /// The database cascades teams (and their notes), courses, share config, plan,
 /// designs and uploaded images. Not removed by a cascade, and therefore deleted
-/// explicitly in the same transaction: the start/end points and the addresses of
+/// explicitly in the same transaction: the end point and the addresses of
 /// points and teams (the project and the teams reference them, not the other
 /// way round), and the participant data that has no foreign key to the team
 /// (audit entries, queued and sent e-mails).
@@ -114,13 +123,10 @@ pub async fn delete_project(
         .select_address_ids_for_project(&mut *tx, project_id)
         .await?;
     let mut point_ids = Vec::new();
-    let start = ProjectRepository
-        .select_start_point_id(&mut *tx, project_id, user_id)
-        .await?;
     let end = ProjectRepository
         .select_end_point_id(&mut *tx, project_id, user_id)
         .await?;
-    for point_id in [start, end].into_iter().flatten() {
+    if let Some(point_id) = end {
         let point = PointRepository.select(&mut *tx, &point_id).await?;
         address_ids.push(point.address.id);
         point_ids.push(point_id);
@@ -185,21 +191,6 @@ pub async fn get_project_meta(
     Ok(ProjectMeta::from_project(project))
 }
 
-pub async fn get_project_start_point(
-    db: &Database,
-    project_id: &Uuid,
-    user_id: &str,
-) -> Result<Option<Point>, AppError> {
-    let mut tx = db.pool.begin().await?;
-    match ProjectRepository
-        .select_start_point_id(&mut *tx, project_id, user_id)
-        .await?
-    {
-        Some(id) => Ok(Some(PointRepository.select(&mut *tx, &id).await?)),
-        None => Ok(None),
-    }
-}
-
 pub async fn get_project_end_point(
     db: &Database,
     project_id: &Uuid,
@@ -213,39 +204,6 @@ pub async fn get_project_end_point(
         Some(id) => Ok(Some(PointRepository.select(&mut *tx, &id).await?)),
         None => Ok(None),
     }
-}
-
-pub async fn set_project_start_point(
-    db: &mut Database,
-    project_id: &Uuid,
-    user_id: &str,
-    data: &Point,
-) -> Result<(), AppError> {
-    let mut tx = db.pool.begin().await?;
-
-    let previous_id = ProjectRepository
-        .select_start_point_id(&mut *tx, project_id, user_id)
-        .await?;
-
-    AddressRepository.insert(&mut *tx, &data.address).await?;
-    PointRepository.insert(&mut *tx, data).await?;
-    ProjectRepository
-        .update_start_point(&mut *tx, project_id, user_id, &data.id)
-        .await?;
-
-    if let Some(previous_id) = previous_id {
-        let previous = PointRepository.select(&mut *tx, &previous_id).await?;
-        PointRepository.delete(&mut *tx, &previous_id).await?;
-        AddressRepository
-            .delete(&mut *tx, &previous.address.id)
-            .await?;
-    }
-
-    PlanRepository
-        .mark_stale_if_not_set_unsafe(&mut *tx, project_id, &Utc::now())
-        .await?;
-    tx.commit().await?;
-    Ok(())
 }
 
 pub async fn set_project_end_point(
@@ -273,34 +231,6 @@ pub async fn set_project_end_point(
             .delete(&mut *tx, &previous.address.id)
             .await?;
     }
-
-    PlanRepository
-        .mark_stale_if_not_set_unsafe(&mut *tx, project_id, &Utc::now())
-        .await?;
-    tx.commit().await?;
-    Ok(())
-}
-
-pub async fn delete_project_start_point(
-    db: &mut Database,
-    project_id: &Uuid,
-    user_id: &str,
-) -> Result<(), AppError> {
-    let mut tx = db.pool.begin().await?;
-
-    let point_id = ProjectRepository
-        .select_start_point_id(&mut *tx, project_id, user_id)
-        .await?
-        .ok_or(AppError::start_point_not_found(*project_id))?;
-    let point = PointRepository.select(&mut *tx, &point_id).await?;
-
-    ProjectRepository
-        .clear_start_point(&mut *tx, project_id, user_id)
-        .await?;
-    PointRepository.delete(&mut *tx, &point_id).await?;
-    AddressRepository
-        .delete(&mut *tx, &point.address.id)
-        .await?;
 
     PlanRepository
         .mark_stale_if_not_set_unsafe(&mut *tx, project_id, &Utc::now())

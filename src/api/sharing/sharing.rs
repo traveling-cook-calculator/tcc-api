@@ -15,7 +15,7 @@ use crate::{
     error::AppError,
 };
 
-use super::get::RequiredFieldDTO;
+use super::get::{RequiredFieldDTO, ShareLanguageDTO};
 
 #[derive(Debug, Deserialize, Validate)]
 pub struct CreateShareConfigRequest {
@@ -25,6 +25,9 @@ pub struct CreateShareConfigRequest {
         message = "must be between 1 and 5,000 characters"
     ))]
     pub invite_text: String,
+    /// Language the share link opens in. Missing means English.
+    #[serde(default)]
+    pub default_language: ShareLanguageDTO,
     pub require_email_verification: bool,
     pub default_needs_check: bool,
     /// Optional for older clients: missing means "what is required" (the former behaviour).
@@ -45,12 +48,25 @@ pub struct CreateShareConfigRequest {
     pub notify_admin_on_review: bool,
     pub notify_admin_on_create: bool,
     pub notify_admin_on_cancel: bool,
+    /// Who is responsible for the event. Shown to the guests (Art. 13 Abs. 1 lit. a GDPR).
+    #[validate(length(min = 1, max = 200, message = "must be between 1 and 200 characters"))]
+    pub organizer_name: String,
+    #[validate(
+        length(max = 254, message = "must be at most 254 characters"),
+        email(message = "must be a valid email address")
+    )]
+    pub organizer_email: String,
+    #[validate(length(max = 500, message = "must be at most 500 characters"))]
+    pub organizer_address: Option<String>,
+    /// Participation only for adults, to be confirmed at the registration.
+    pub require_adult: bool,
 }
 
 impl CreateShareConfigRequest {
     pub fn to_domain(&self, time: &DateTime<Utc>) -> ShareTeamConfig {
         ShareTeamConfig {
             invite_text: self.invite_text.clone(),
+            default_language: self.default_language.to_domain(),
             require_email_verification: self.require_email_verification,
             default_needs_check: self.default_needs_check,
             allowed_fields: self
@@ -76,6 +92,15 @@ impl CreateShareConfigRequest {
             notify_admin_on_review: self.notify_admin_on_review,
             notify_admin_on_cancel: self.notify_admin_on_cancel,
             notify_admin_on_create: self.notify_admin_on_create,
+            organizer_name: self.organizer_name.trim().to_owned(),
+            organizer_email: self.organizer_email.trim().to_owned(),
+            organizer_address: self
+                .organizer_address
+                .as_deref()
+                .map(str::trim)
+                .filter(|address| !address.is_empty())
+                .map(str::to_owned),
+            require_adult: self.require_adult,
             created: *time,
         }
     }

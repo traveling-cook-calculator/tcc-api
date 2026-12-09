@@ -124,10 +124,10 @@ pub fn hard_delete_team(project_id: &Uuid, team_id: &Uuid) {
     assert!(res.status().is_success(), "Response: {:#?}", res);
 }
 
-/// Marks the plan stale unconditionally by setting the project's start
+/// Marks the plan stale unconditionally by setting the project's end
 /// point (independent of which teams the plan references — see feature MD
-/// §4.6, "the project's start or end point is set, changed, or deleted").
-pub fn set_start_point(project_id: &Uuid) {
+/// §4.6, "the project's end point is set, changed, or deleted").
+pub fn set_end_point(project_id: &Uuid) {
     let (token, _) = get_user_1();
     let payload = json!({
         "address": {
@@ -135,12 +135,12 @@ pub fn set_start_point(project_id: &Uuid) {
             "latitude": 50.11278393458553,
             "longitude": 8.682874268586934,
         },
-        "name": "Start",
-        "time": "18:00",
+        "name": "End",
+        "time": "23:00",
     });
     let (client, base_url) = get_client();
     let res = client
-        .patch(format!("{}/project/{}/start_point", base_url, project_id))
+        .patch(format!("{}/project/{}/end_point", base_url, project_id))
         .header("authorization", format!("Bearer {}", token))
         .json(&payload)
         .header("x-forwarded-for", "127.0.0.1")

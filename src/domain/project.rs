@@ -12,7 +12,6 @@ pub struct Project {
     pub edited: DateTime<Utc>,
     pub occur: DateTime<Utc>,
     pub admin_notification_email: Option<String>,
-    pub start_point: Option<Point>,
     pub end_point: Option<Point>,
 }
 

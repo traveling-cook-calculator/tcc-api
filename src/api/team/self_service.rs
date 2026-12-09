@@ -17,12 +17,6 @@ use crate::{
 
 use super::get_user_id;
 
-#[derive(Debug, Deserialize, Validate)]
-pub struct CancelTeamRequest {
-    #[validate(length(max = 1000, message = "must be at most 1,000 characters"))]
-    pub reason: Option<String>,
-}
-
 /// Unified resend endpoint with a fixed URL structure. `team_id` always
 /// lives in the path. The role is distinguished via headers:
 /// - Admin: `Authorization: Bearer <JWT>` (no limit)
@@ -51,29 +45,22 @@ pub(super) async fn resend_verification(
     .await
 }
 
-/// Self-service: cancel the team. Participant-only action, notifies the admin if enabled.
-/// The team is not deleted: it keeps its contact data (name, mail, phone) until the organiser
-/// confirms the cancellation (deleting the team). Diets, members and address are deleted at once.
-#[tracing::instrument(skip(state, headers, payload))]
+/// Self-service: cancel the team and delete its personal data (the same action, there is no
+/// difference between canceling and deleting). Participant-only, possible at any time, notifies
+/// the admin if enabled. The organiser keeps the team name, his notes and the fact of the
+/// cancellation; mail, phone, address, members and diets are deleted at once.
+#[tracing::instrument(skip(state, headers))]
 pub(super) async fn cancel_team(
     State(mut state): State<AppState>,
     Path((project_id, team_id)): Path<(Uuid, Uuid)>,
     headers: HeaderMap,
-    ValidatedJson(payload): ValidatedJson<CancelTeamRequest>,
 ) -> Result<(), AppError> {
     let access_token = headers
         .get(ACCESS_TOKEN_HEADER)
         .and_then(|v| v.to_str().ok())
         .ok_or_else(|| AppError::missing_header(ACCESS_TOKEN_HEADER.to_string()))?;
 
-    team::cancel_by_token(
-        &mut state.db,
-        access_token,
-        payload.reason.as_deref(),
-        &project_id,
-        &team_id,
-    )
-    .await
+    team::cancel_by_token(&mut state.db, access_token, &project_id, &team_id).await
 }
 
 #[derive(Debug, Deserialize, Validate)]

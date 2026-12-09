@@ -8,7 +8,7 @@ use crate::error::AppError;
 use crate::infrastructure::db::address::AddressEntity;
 
 /// Compares two tokens without leaking where they differ.
-fn token_matches(stored: &str, provided: &str) -> bool {
+pub(crate) fn token_matches(stored: &str, provided: &str) -> bool {
     use subtle::ConstantTimeEq;
     stored.as_bytes().ct_eq(provided.as_bytes()).into()
 }
@@ -90,6 +90,10 @@ struct TeamEntity {
     email_verified_at: Option<DateTime<Utc>>,
     verification_resend_count: i32,
     last_route_hash: Option<String>,
+    diets_consent_at: Option<DateTime<Utc>>,
+    diets_consent_version: Option<String>,
+    adult_confirmed_at: Option<DateTime<Utc>>,
+    contact_name: Option<String>,
 }
 
 impl TeamEntity {
@@ -113,6 +117,10 @@ impl TeamEntity {
             email_verified_at: team.email_verified_at,
             verification_resend_count: team.verification_resend_count as i32,
             last_route_hash: team.last_route_hash.clone(),
+            diets_consent_at: team.diets_consent_at,
+            diets_consent_version: team.diets_consent_version.clone(),
+            adult_confirmed_at: team.adult_confirmed_at,
+            contact_name: team.contact_name.clone(),
         }
     }
 
@@ -136,6 +144,10 @@ impl TeamEntity {
             email_verified_at: self.email_verified_at,
             verification_resend_count: self.verification_resend_count as u32,
             last_route_hash: self.last_route_hash.clone(),
+            diets_consent_at: self.diets_consent_at,
+            diets_consent_version: self.diets_consent_version.clone(),
+            adult_confirmed_at: self.adult_confirmed_at,
+            contact_name: self.contact_name.clone(),
         }
     }
 }
@@ -169,22 +181,33 @@ impl TeamWithAddressRow {
             email_verified_at: self.team.email_verified_at,
             verification_resend_count: self.team.verification_resend_count as u32,
             last_route_hash: self.team.last_route_hash.clone(),
+            diets_consent_at: self.team.diets_consent_at,
+            diets_consent_version: self.team.diets_consent_version.clone(),
+            adult_confirmed_at: self.team.adult_confirmed_at,
+            contact_name: self.team.contact_name.clone(),
         }
     }
 }
 
+/// Join that adds the main contact person (mail, phone, diets) to a team row.
+const PRIMARY_PERSON_JOIN: &str = "LEFT JOIN person pp ON pp.team_id = t.id AND pp.is_primary";
+
 const TEAM_COLUMS: &str = "
     t.id AS team_id, t.project_id, t.created_by_user, t.name, t.created, t.edited,
-    t.address, t.mail, t.phone, t.members, t.diets,
+    t.address, pp.mail, pp.phone, t.members, pp.diets,
     t.status, t.canceled_at, t.cancel_reason, t.access_token,
-    t.email_verified_at, t.verification_resend_count, t.last_route_hash
+    t.email_verified_at, t.verification_resend_count, t.last_route_hash,
+    pp.diets_consent_at, pp.diets_consent_version, t.adult_confirmed_at,
+    pp.name AS contact_name
 ";
 
 const TEAM_ADDRESS_COLUMNS: &str = "
     t.id AS team_id, t.project_id, t.created_by_user, t.name, t.created, t.edited,
-    t.address, t.mail, t.phone, t.members, t.diets,
+    t.address, pp.mail, pp.phone, t.members, pp.diets,
     t.status, t.canceled_at, t.cancel_reason, t.access_token,
     t.email_verified_at, t.verification_resend_count, t.last_route_hash,
+    pp.diets_consent_at, pp.diets_consent_version, t.adult_confirmed_at,
+    pp.name AS contact_name,
     a.id, a.address_text, a.latitude, a.longitude";
 
 impl TeamRepository {
@@ -197,14 +220,24 @@ impl TeamRepository {
     {
         let team = TeamEntity::from_domain(data);
 
+        // One statement: the team and its main contact person (who holds the mail, phone and
+        // diets) are created together.
         let result = sqlx::query(
-            "INSERT INTO team
-                (id, project_id, created_by_user, name, created, edited,
-                 address, mail, phone, members, diets,
-                 status, canceled_at, cancel_reason, access_token,
-                 email_verified_at, verification_resend_count, last_route_hash)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11,
-                     $12, $13, $14, $15, $16, $17, $18)",
+            "WITH t AS (
+                 INSERT INTO team
+                    (id, project_id, created_by_user, name, created, edited,
+                     address, members,
+                     status, canceled_at, cancel_reason, access_token,
+                     email_verified_at, verification_resend_count, last_route_hash,
+                     adult_confirmed_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+                 RETURNING id
+             )
+             INSERT INTO person
+                (id, team_id, is_primary, name, mail, phone, diets,
+                 diets_consent_at, diets_consent_version, created, edited)
+             SELECT gen_random_uuid(), t.id, true, COALESCE($17, $4), $18, $19, $20, $21, $22, $5, $6
+             FROM t",
         )
         .bind(team.id)
         .bind(team.project_id)
@@ -213,10 +246,7 @@ impl TeamRepository {
         .bind(team.created)
         .bind(team.edited)
         .bind(team.address)
-        .bind(&team.mail)
-        .bind(&team.phone)
         .bind(team.members)
-        .bind(&team.diets)
         .bind(team.status)
         .bind(team.canceled_at)
         .bind(&team.cancel_reason)
@@ -224,6 +254,13 @@ impl TeamRepository {
         .bind(team.email_verified_at)
         .bind(team.verification_resend_count)
         .bind(&team.last_route_hash)
+        .bind(team.adult_confirmed_at)
+        .bind(&team.contact_name)
+        .bind(&team.mail)
+        .bind(&team.phone)
+        .bind(&team.diets)
+        .bind(team.diets_consent_at)
+        .bind(&team.diets_consent_version)
         .execute(executor)
         .await;
 
@@ -306,6 +343,7 @@ impl TeamRepository {
              FROM team t
              INNER JOIN project car ON car.id = t.project_id
              INNER JOIN address a ON a.id = t.address
+             LEFT JOIN person pp ON pp.team_id = t.id AND pp.is_primary
              WHERE car.id = $1 AND car.user_id = $2
              ORDER BY {}
              LIMIT $3 OFFSET $4",
@@ -340,6 +378,7 @@ impl TeamRepository {
              FROM team t
              INNER JOIN project car ON car.id = t.project_id
              INNER JOIN address a ON a.id = t.address
+             LEFT JOIN person pp ON pp.team_id = t.id AND pp.is_primary
              WHERE car.id = $1 AND car.user_id = $2
              ORDER BY t.created ASC",
             TEAM_ADDRESS_COLUMNS
@@ -369,6 +408,7 @@ impl TeamRepository {
             "SELECT {}
              FROM team t
              INNER JOIN address a ON a.id = t.address
+             LEFT JOIN person pp ON pp.team_id = t.id AND pp.is_primary
              WHERE t.project_id = $1 AND t.id = ANY($2)
              ORDER BY t.created ASC",
             TEAM_ADDRESS_COLUMNS
@@ -401,6 +441,7 @@ impl TeamRepository {
              FROM team t
              INNER JOIN project car ON car.id = t.project_id
              INNER JOIN address a ON a.id = t.address
+             LEFT JOIN person pp ON pp.team_id = t.id AND pp.is_primary
              WHERE t.id = $1 AND car.id = $2 AND car.user_id = $3",
             TEAM_ADDRESS_COLUMNS
         );
@@ -445,6 +486,7 @@ impl TeamRepository {
             "SELECT {}
              FROM team t
              INNER JOIN address a ON a.id = t.address
+             LEFT JOIN person pp ON pp.team_id = t.id AND pp.is_primary
              WHERE t.id = $1 AND t.project_id = $2",
             TEAM_ADDRESS_COLUMNS
         );
@@ -489,6 +531,7 @@ impl TeamRepository {
             "SELECT {}
              FROM team t
              INNER JOIN address a ON a.id = t.address
+             LEFT JOIN person pp ON pp.team_id = t.id AND pp.is_primary
              WHERE t.project_id = $1 AND t.id = ANY($2)",
             TEAM_ADDRESS_COLUMNS
         );
@@ -510,6 +553,7 @@ impl TeamRepository {
             "SELECT {}
              FROM team t
              INNER JOIN address a ON a.id = t.address
+             LEFT JOIN person pp ON pp.team_id = t.id AND pp.is_primary
              WHERE t.id = $1",
             TEAM_ADDRESS_COLUMNS
         );
@@ -547,6 +591,7 @@ impl TeamRepository {
             "SELECT {}
              FROM team t
              INNER JOIN address a ON a.id = t.address
+             LEFT JOIN person pp ON pp.team_id = t.id AND pp.is_primary
              WHERE t.id = $1
                AND (
                    t.project_id IN (
@@ -585,6 +630,7 @@ impl TeamRepository {
             "SELECT {}
              FROM team t
              INNER JOIN address a ON a.id = t.address
+             LEFT JOIN person pp ON pp.team_id = t.id AND pp.is_primary
              WHERE t.id = $1 AND t.project_id = $2
              FOR UPDATE OF t",
             TEAM_ADDRESS_COLUMNS
@@ -625,6 +671,7 @@ impl TeamRepository {
         let query = format!(
             "SELECT {}
              FROM team t
+             LEFT JOIN person pp ON pp.team_id = t.id AND pp.is_primary
              WHERE t.project_id = $1 AND t.id = ANY($2)",
             TEAM_COLUMS
         );
@@ -701,20 +748,37 @@ impl TeamRepository {
         let team = TeamEntity::from_domain(data);
 
         let affected = sqlx::query(
-            "UPDATE team
-             SET name = $1, edited = $2, address = $3, mail = $4,
-                 phone = $5, members = $6, diets = $7, status = $8
-             WHERE id = $9",
+            "WITH t AS (
+                 UPDATE team
+                 SET name = $1, edited = $2, address = $3, members = $4, status = $5,
+                     adult_confirmed_at = $6
+                 WHERE id = $7
+                 RETURNING id
+             )
+             INSERT INTO person
+                (id, team_id, is_primary, name, mail, phone, diets,
+                 diets_consent_at, diets_consent_version, created, edited)
+             SELECT gen_random_uuid(), t.id, true, COALESCE($8, $1), $9, $10, $11, $12, $13, $2, $2
+             FROM t
+             ON CONFLICT (team_id) WHERE is_primary DO UPDATE
+             SET name = EXCLUDED.name, mail = EXCLUDED.mail, phone = EXCLUDED.phone,
+                 diets = EXCLUDED.diets, diets_consent_at = EXCLUDED.diets_consent_at,
+                 diets_consent_version = EXCLUDED.diets_consent_version,
+                 edited = EXCLUDED.edited",
         )
         .bind(&team.name)
         .bind(team.edited)
         .bind(team.address)
+        .bind(team.members)
+        .bind(&team.status)
+        .bind(team.adult_confirmed_at)
+        .bind(team.id)
+        .bind(&team.contact_name)
         .bind(&team.mail)
         .bind(&team.phone)
-        .bind(team.members)
         .bind(&team.diets)
-        .bind(&team.status)
-        .bind(team.id)
+        .bind(team.diets_consent_at)
+        .bind(&team.diets_consent_version)
         .execute(executor)
         .await
         .map_err(AppError::from)?
@@ -756,24 +820,28 @@ impl TeamRepository {
         Ok(())
     }
 
+    /// Cancels the team and deletes ALL its personal data in the same statement: mail, phone,
+    /// members, diets (with the consent record), the age confirmation, the verification state and
+    /// the account the team registered with. What stays is what the organiser needs to know:
+    /// the team name, that the team canceled and when. The address row is emptied separately.
     #[tracing::instrument(skip(self, executor))]
     pub async fn update_cancel<'e, E>(
         &self,
         executor: E,
         id_filter: &Uuid,
         time: &DateTime<Utc>,
-        reason: Option<&str>,
     ) -> Result<(), AppError>
     where
         E: sqlx::PgExecutor<'e>,
     {
         let affected = sqlx::query(
-            "UPDATE team SET status = 'canceled', canceled_at = $1, cancel_reason = $2, edited = $1,
-                 diets = NULL, members = NULL, verify_secret_hash = NULL
-             WHERE id = $3",
+            "WITH gone AS (DELETE FROM person WHERE team_id = $2)
+             UPDATE team SET status = 'canceled', canceled_at = $1, edited = $1,
+                 cancel_reason = NULL, members = NULL, adult_confirmed_at = NULL,
+                 email_verified_at = NULL, verify_secret_hash = NULL, created_by_user = NULL
+             WHERE id = $2",
         )
         .bind(time)
-        .bind(reason)
         .bind(id_filter)
         .execute(executor)
         .await
@@ -836,12 +904,14 @@ impl TeamRepository {
     where
         E: sqlx::PgExecutor<'e>,
     {
-        sqlx::query("UPDATE team SET email_verified_at = $1, verify_secret_hash = NULL WHERE id = $2")
-            .bind(time)
-            .bind(team_id)
-            .execute(executor)
-            .await
-            .map_err(AppError::from)?;
+        sqlx::query(
+            "UPDATE team SET email_verified_at = $1, verify_secret_hash = NULL WHERE id = $2",
+        )
+        .bind(time)
+        .bind(team_id)
+        .execute(executor)
+        .await
+        .map_err(AppError::from)?;
         Ok(())
     }
 

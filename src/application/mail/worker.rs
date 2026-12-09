@@ -78,6 +78,7 @@ fn type_name(t: EmailType) -> &'static str {
         EmailType::Invitation => "invitation",
         EmailType::RouteUpdate => "route_update",
         EmailType::AdminNotification => "admin_notification",
+        EmailType::PersonInvitation => "person_invitation",
     }
 }
 

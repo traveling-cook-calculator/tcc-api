@@ -235,6 +235,7 @@ async fn purge_participant_data(
         .projects_with_expired_participant_data(
             &db.pool,
             policy.participant_data_days,
+            policy.participant_max_age_days,
             policy.batch_size,
         )
         .await?;

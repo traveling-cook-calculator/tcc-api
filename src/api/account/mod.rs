@@ -30,6 +30,7 @@ pub fn routes(app_state: AppState) -> Router<AppState> {
     Router::new()
         .route("/me/export", get(export_account))
         .route("/me", axum::routing::delete(erase_account))
+        .route("/me/terms", get(get_terms).put(accept_terms))
         .route_layer(from_fn_with_state(
             app_state.clone(),
             require_permission(USER_ROLE),
@@ -71,8 +72,23 @@ struct TeamOut {
     canceled_at: Option<DateTime<Utc>>,
     cancel_reason: Option<String>,
     email_verified_at: Option<DateTime<Utc>>,
+    persons: Vec<PersonOut>,
     notes: Vec<NoteOut>,
     audit_log: Vec<AuditOut>,
+}
+
+#[derive(Serialize)]
+struct PersonOut {
+    id: Uuid,
+    is_primary: bool,
+    name: String,
+    mail: Option<String>,
+    phone: Option<String>,
+    diets: Option<String>,
+    diets_consent_at: Option<DateTime<Utc>>,
+    diets_consent_version: Option<String>,
+    created: DateTime<Utc>,
+    edited: DateTime<Utc>,
 }
 
 #[derive(Serialize)]
@@ -124,6 +140,22 @@ fn team_out(t: &TeamExport) -> TeamOut {
         canceled_at: t.team.canceled_at,
         cancel_reason: t.team.cancel_reason.clone(),
         email_verified_at: t.team.email_verified_at,
+        persons: t
+            .persons
+            .iter()
+            .map(|p| PersonOut {
+                id: p.id,
+                is_primary: p.is_primary,
+                name: p.name.clone(),
+                mail: p.mail.clone(),
+                phone: p.phone.clone(),
+                diets: p.diets.clone(),
+                diets_consent_at: p.diets_consent_at,
+                diets_consent_version: p.diets_consent_version.clone(),
+                created: p.created,
+                edited: p.edited,
+            })
+            .collect(),
         notes: t
             .notes
             .iter()
@@ -155,7 +187,6 @@ fn project_out(p: &ProjectExport) -> Value {
         "edited": p.project.edited,
         "occur": p.project.occur,
         "admin_notification_email": p.project.admin_notification_email,
-        "start_point": p.start_point.as_ref().map(point_out),
         "end_point": p.end_point.as_ref().map(point_out),
         "courses": p.courses.iter().map(|c| json!({"id": c.id, "name": c.name, "time": c.time})).collect::<Vec<_>>(),
         "registration": p.share.as_ref().map(|s| json!({
@@ -191,9 +222,13 @@ async fn export_account(
         "Account data exported"
     );
 
+    let terms = account::terms_history(&state.db, &claims.sub).await?;
     let body = json!({
         "exported_at": Utc::now(),
         "user_id": claims.sub,
+        "terms_accepted": terms.iter().map(|(version, at)| json!({
+            "version": version, "accepted_at": at
+        })).collect::<Vec<_>>(),
         "projects": projects.iter().map(project_out).collect::<Vec<_>>(),
         "note": "Uploaded images of the schedule designs are available through the design image endpoints. Access tokens of teams are credentials and not part of the export.",
     });
@@ -203,6 +238,46 @@ async fn export_account(
         HeaderValue::from_static("attachment; filename=\"tcc-export.json\""),
     );
     Ok(response)
+}
+
+#[derive(Serialize)]
+struct TermsStatus {
+    /// The version an organiser has to accept to create projects.
+    current_version: &'static str,
+    /// The user has accepted `current_version`.
+    accepted: bool,
+}
+
+/// Whether the user has accepted the current terms of use.
+#[tracing::instrument(skip_all)]
+async fn get_terms(
+    Extension(claims): Extension<Claims>,
+    State(state): State<AppState>,
+) -> Result<Json<TermsStatus>, AppError> {
+    Ok(Json(TermsStatus {
+        current_version: account::TERMS_VERSION,
+        accepted: account::terms_accepted(&state.db, &claims.sub).await?,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+struct AcceptTermsRequest {
+    version: String,
+}
+
+/// The user accepts the terms of use (which contain the data processing agreement). Only the
+/// current version can be accepted; the time is stored as proof.
+#[tracing::instrument(skip_all)]
+async fn accept_terms(
+    Extension(claims): Extension<Claims>,
+    State(state): State<AppState>,
+    Json(payload): Json<AcceptTermsRequest>,
+) -> Result<Json<TermsStatus>, AppError> {
+    account::accept_terms(&state.db, &claims.sub, &payload.version).await?;
+    Ok(Json(TermsStatus {
+        current_version: account::TERMS_VERSION,
+        accepted: true,
+    }))
 }
 
 #[derive(Debug, Deserialize)]

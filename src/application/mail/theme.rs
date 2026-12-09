@@ -221,10 +221,13 @@ mod tests {
     fn any_design_colour_yields_readable_text() {
         // text on the band and on buttons must reach 4.5:1 whatever colours the organiser picks
         for colour in [
-            "#000000", "#ffffff", "#ff0000", "#00ff00", "#0000ff", "#ffff00", "#808080",
-            "#ff8800", "#123456", "#fedcba",
+            "#000000", "#ffffff", "#ff0000", "#00ff00", "#0000ff", "#ffff00", "#808080", "#ff8800",
+            "#123456", "#fedcba",
         ] {
-            let d = design(colour, vec![shape(colour, 10.0, 10.0), shape("#2563eb", 50.0, 50.0)]);
+            let d = design(
+                colour,
+                vec![shape(colour, 10.0, 10.0), shape("#2563eb", 50.0, 50.0)],
+            );
             let t = MailTheme::from_design(&d);
             let c = |a: &str, b: &str| Rgb::parse(a).unwrap().contrast(Rgb::parse(b).unwrap());
             assert!(c(&t.band_text, &t.band_bg) >= 4.5, "band on {colour}");

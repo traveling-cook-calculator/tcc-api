@@ -11,18 +11,21 @@ use uuid::Uuid;
 
 use super::templates::{
     AdminNotificationEmailContext, AdminNotificationKind, EmailLanguage, InvitationEmailContext,
-    RouteStopEmailContext, RouteUpdateEmailContext,
+    PersonInvitationEmailContext, RouteStopEmailContext, RouteUpdateEmailContext,
 };
 use super::theme::MailTheme;
 use crate::{
     domain::mail::{
         AdminNotificationMail, AdminNotificationReason, EmailOutbox, EmailType, InvitationMail,
-        RouteUpdateMail,
+        PersonInvitationMail, RouteUpdateMail,
     },
     error::AppError,
     infrastructure::{
         Database,
-        db::{CourseRepository, design::DesignRepository, plan::PlanRepository, team::TeamRepository},
+        db::{
+            CourseRepository, design::DesignRepository, plan::PlanRepository,
+            sharing::ShareRepository, team::TeamRepository,
+        },
     },
 };
 
@@ -62,6 +65,20 @@ impl From<AppError> for ContextError {
 
 /// Link for the participant. The token is placed in the URL fragment: it is
 /// never sent to a server and does not end up in logs or referrer headers.
+/// The link of a member of a team (own key in the fragment, never sent to a server).
+pub fn build_person_deeplink_url(
+    base_url: &str,
+    project_id: &Uuid,
+    team_id: &Uuid,
+    person_id: &Uuid,
+    access_token: &str,
+) -> String {
+    format!(
+        "{}/project/{project_id}/team/{team_id}/person/{person_id}#token={access_token}",
+        base_url.trim_end_matches('/')
+    )
+}
+
 pub fn build_team_deeplink_url(
     base_url: &str,
     project_id: &Uuid,
@@ -185,7 +202,10 @@ pub(crate) fn insert_common(context: &mut Value, settings: &MailSettings, theme:
     map.insert("theme_accent".into(), theme.accent.clone().into());
     map.insert("theme_on_accent".into(), theme.on_accent.clone().into());
     map.insert("theme_link".into(), theme.link.clone().into());
-    map.insert("theme_heading_font".into(), theme.heading_font.clone().into());
+    map.insert(
+        "theme_heading_font".into(),
+        theme.heading_font.clone().into(),
+    );
 }
 
 /// The context of the mail itself, and the project whose design gives the mail its colours.
@@ -203,8 +223,16 @@ async fn build_type_context(
                 serde_json::from_value(row.context.clone()).map_err(invalid)?;
             let team_id = row.team_id.ok_or(ContextError::Gone)?;
             let project_id = project_of(db, row, queued.project_id).await?;
+            // Whoever registered the team may not be the person the mail reaches (the organiser can
+            // enter a team): the mail says who is responsible for the data (Art. 13/14 GDPR).
+            let share = ShareRepository
+                .select(&db.pool, &project_id)
+                .await
+                .map_err(|_| ContextError::Gone)?;
             serde_json::to_value(InvitationEmailContext {
                 language: settings.default_language,
+                organizer_name: share.organizer_name,
+                organizer_email: share.organizer_email,
                 team_name: queued.team_name,
                 project_name: queued.project_name,
                 deeplink_url: build_team_deeplink_url(
@@ -223,6 +251,33 @@ async fn build_type_context(
                     )
                 }),
                 requires_verification: queued.require_email_verification,
+            })
+            .map(|value| (value, None))
+            .map_err(to_json)
+        }
+
+        EmailType::PersonInvitation => {
+            let queued: PersonInvitationMail =
+                serde_json::from_value(row.context.clone()).map_err(invalid)?;
+            let team_id = row.team_id.ok_or(ContextError::Gone)?;
+            let share = ShareRepository
+                .select(&db.pool, &queued.project_id)
+                .await
+                .map_err(|_| ContextError::Gone)?;
+            serde_json::to_value(PersonInvitationEmailContext {
+                language: settings.default_language,
+                person_name: queued.person_name,
+                team_name: queued.team_name,
+                project_name: queued.project_name,
+                organizer_name: share.organizer_name,
+                organizer_email: share.organizer_email,
+                deeplink_url: build_person_deeplink_url(
+                    &settings.team_deeplink_base_url,
+                    &queued.project_id,
+                    &team_id,
+                    &queued.person_id,
+                    &queued.access_token,
+                ),
             })
             .map(|value| (value, None))
             .map_err(to_json)
@@ -253,6 +308,7 @@ async fn build_type_context(
                     &token,
                 ),
                 has_no_stops: stops.is_empty(),
+                is_update: queued.is_update,
                 stops,
             })
             .map(|value| (value, Some(project_id)))
@@ -293,8 +349,9 @@ async fn build_type_context(
     }
 }
 
-/// The stops of one team in plan order: where it hosts and where it is a
-/// guest, with course and host.
+/// The stops of one team in plan order: course, time and the role of the team (cooking or
+/// guest). Neither the name nor the address of another team is part of it: the mail stays in
+/// the mailbox of the recipient, the details are shown in the plan behind the link.
 async fn route_stops(
     db: &Database,
     project_id: &Uuid,
@@ -315,23 +372,16 @@ async fn route_stops(
     let courses = CourseRepository
         .select_all_for_project_unsafe(&db.pool, project_id)
         .await?;
-    let host_ids: Vec<Uuid> = mine.iter().map(|h| h.host).collect();
-    let hosts = TeamRepository
-        .select_with_address_by_ids_unsafe(&db.pool, project_id, &host_ids)
-        .await?;
 
     let mut stops = Vec::with_capacity(mine.len());
     for (index, hosting) in mine.iter().enumerate() {
         let course = courses.iter().find(|c| c.id == hosting.name);
-        let host = hosts.iter().find(|t| t.id == hosting.host);
         stops.push(RouteStopEmailContext {
             order: index + 1,
             course_name: course.map(|c| c.name.clone()).unwrap_or_default(),
             course_time: course.map(|c| c.time.clone()).unwrap_or_default(),
             is_host: hosting.host == *team_id,
             is_guest: hosting.host != *team_id,
-            host_team_name: host.map(|t| t.name.clone()).unwrap_or_default(),
-            address_text: host.map(|t| t.address.address.clone()).unwrap_or_default(),
         });
     }
     Ok(stops)

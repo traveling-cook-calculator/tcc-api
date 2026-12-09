@@ -2,8 +2,11 @@ use reqwest::StatusCode;
 use uuid::Uuid;
 
 use crate::{
-    auth::{get_user_1, get_user_2}, get_client, project::{
-        get_test::{execute_get_meta, get_project_meta}, post_test::{create_project, get_project_create_json},
+    auth::{get_user_1, get_user_2},
+    get_client,
+    project::{
+        get_test::{execute_get_meta, get_project_meta},
+        post_test::{create_project, get_project_create_json},
     },
 };
 

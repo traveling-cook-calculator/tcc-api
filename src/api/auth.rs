@@ -18,6 +18,8 @@ use crate::{error::AppError, telemetry::metrics::metrics};
 
 pub const USER_ROLE: &str = "user";
 pub const ACCESS_TOKEN_HEADER: &str = "x-access-token";
+/// The own key of a member of a team (see `application/person.rs`).
+pub const PERSON_TOKEN_HEADER: &str = "x-person-token";
 
 #[derive(Debug)]
 #[allow(dead_code)]

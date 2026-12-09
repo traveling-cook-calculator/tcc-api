@@ -12,7 +12,7 @@ use crate::{
     AppState,
     api::auth::Claims,
     application::sharing,
-    domain::team::{RequiredField, ShareTeamConfig},
+    domain::team::{RequiredField, ShareLanguage, ShareTeamConfig},
     error::AppError,
 };
 
@@ -45,9 +45,35 @@ impl RequiredFieldDTO {
     }
 }
 
+/// The language a share link opens in: `"de"` or `"en"`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ShareLanguageDTO {
+    De,
+    #[default]
+    En,
+}
+
+impl ShareLanguageDTO {
+    pub(super) fn from_domain(language: ShareLanguage) -> Self {
+        match language {
+            ShareLanguage::De => Self::De,
+            ShareLanguage::En => Self::En,
+        }
+    }
+
+    pub(super) fn to_domain(self) -> ShareLanguage {
+        match self {
+            Self::De => ShareLanguage::De,
+            Self::En => ShareLanguage::En,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ShareTeamConfigDTO {
     pub invite_text: String,
+    pub default_language: ShareLanguageDTO,
     pub require_email_verification: bool,
     pub default_needs_check: bool,
     /// What a guest may enter at all (name and address are always asked).
@@ -62,6 +88,10 @@ pub struct ShareTeamConfigDTO {
     pub notify_admin_on_review: bool,
     pub notify_admin_on_create: bool,
     pub notify_admin_on_cancel: bool,
+    pub organizer_name: String,
+    pub organizer_email: String,
+    pub organizer_address: Option<String>,
+    pub require_adult: bool,
     pub created: DateTime<Utc>,
 }
 
@@ -75,6 +105,7 @@ impl ShareTeamConfigDTO {
     pub fn from_domain(config: ShareTeamConfig) -> Self {
         ShareTeamConfigDTO {
             invite_text: config.invite_text,
+            default_language: ShareLanguageDTO::from_domain(config.default_language),
             require_email_verification: config.require_email_verification,
             default_needs_check: config.default_needs_check,
             allowed_fields: config
@@ -98,6 +129,10 @@ impl ShareTeamConfigDTO {
             notify_admin_on_review: config.notify_admin_on_review,
             notify_admin_on_cancel: config.notify_admin_on_cancel,
             notify_admin_on_create: config.notify_admin_on_create,
+            organizer_name: config.organizer_name,
+            organizer_email: config.organizer_email,
+            organizer_address: config.organizer_address,
+            require_adult: config.require_adult,
             created: config.created,
         }
     }
@@ -140,7 +175,11 @@ pub(super) async fn get_share_config(
 #[derive(Debug, Serialize)]
 pub struct PublicShareConfigDTO {
     pub project_name: String,
+    /// The day of the event.
+    pub event_date: DateTime<Utc>,
     pub invite_text: String,
+    /// The language the page opens in; the guest can switch.
+    pub default_language: ShareLanguageDTO,
     pub require_email_verification: bool,
     pub default_needs_check: bool,
     pub allowed_fields: Vec<RequiredFieldDTO>,
@@ -154,6 +193,12 @@ pub struct PublicShareConfigDTO {
     pub registration_full: bool,
     /// The organiser has chosen a design, so teams may see their plan.
     pub plan_published: bool,
+    /// Who is responsible for the event (the controller towards the guests).
+    pub organizer_name: String,
+    pub organizer_email: String,
+    pub organizer_address: Option<String>,
+    /// The guest has to confirm that he or she is of age.
+    pub require_adult: bool,
     pub created: DateTime<Utc>,
 }
 
@@ -173,11 +218,15 @@ pub(super) async fn get_public_share_config(
     let public = sharing::get_public(&state.db, &project_id).await?;
     let config = public.config;
     let fields = |list: Vec<RequiredField>| -> Vec<RequiredFieldDTO> {
-        list.into_iter().map(RequiredFieldDTO::from_domain).collect()
+        list.into_iter()
+            .map(RequiredFieldDTO::from_domain)
+            .collect()
     };
     Ok(PublicShareConfigDTO {
         project_name: public.project_name,
+        event_date: public.event_date,
         invite_text: config.invite_text,
+        default_language: ShareLanguageDTO::from_domain(config.default_language),
         require_email_verification: config.require_email_verification,
         default_needs_check: config.default_needs_check,
         allowed_fields: fields(config.allowed_fields),
@@ -188,6 +237,10 @@ pub(super) async fn get_public_share_config(
         review_trigger_fields: fields(config.review_trigger_fields),
         registration_full: public.registration_full,
         plan_published: public.plan_published,
+        organizer_name: config.organizer_name,
+        organizer_email: config.organizer_email,
+        organizer_address: config.organizer_address,
+        require_adult: config.require_adult,
         created: config.created,
     })
 }

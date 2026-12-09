@@ -23,6 +23,10 @@ pub struct RetentionPolicy {
     /// Participant data (teams, notes, audit entries, mails, plan) is deleted
     /// this many days after the event (`project.occur`).
     pub participant_data_days: i64,
+    /// Upper limit that does not depend on the event date: participant data is deleted at the
+    /// latest this many days after a team registered, even if the organiser moved the event
+    /// date far into the future (storage limitation, Art. 5 Abs. 1 lit. e GDPR).
+    pub participant_max_age_days: i64,
     /// Contact data of a canceled team (mail, phone, diets, reason, queued
     /// mails) is wiped this many days after the cancellation.
     pub canceled_team_days: i64,
@@ -48,6 +52,8 @@ impl Default for RetentionPolicy {
             interval_secs: 3600,
             batch_size: 50,
             participant_data_days: 30,
+            // an event may be at most 12 months ahead (366 days) + 30 days + buffer
+            participant_max_age_days: 450,
             canceled_team_days: 14,
             project_days: 365,
             outbox_sent_days: 14,
@@ -67,6 +73,10 @@ impl RetentionPolicy {
                 "RETENTION_PARTICIPANT_DATA_DAYS",
                 self.participant_data_days,
             ),
+            (
+                "RETENTION_PARTICIPANT_MAX_AGE_DAYS",
+                self.participant_max_age_days,
+            ),
             ("RETENTION_CANCELED_TEAM_DAYS", self.canceled_team_days),
             ("RETENTION_PROJECT_DAYS", self.project_days),
             ("RETENTION_OUTBOX_SENT_DAYS", self.outbox_sent_days),
@@ -82,6 +92,12 @@ impl RetentionPolicy {
         if self.project_days < self.participant_data_days {
             return Err(
                 "RETENTION_PROJECT_DAYS must not be shorter than RETENTION_PARTICIPANT_DATA_DAYS"
+                    .to_string(),
+            );
+        }
+        if self.participant_max_age_days < self.participant_data_days {
+            return Err(
+                "RETENTION_PARTICIPANT_MAX_AGE_DAYS must not be shorter than RETENTION_PARTICIPANT_DATA_DAYS"
                     .to_string(),
             );
         }

@@ -3,6 +3,7 @@ pub mod audit_log;
 pub mod course;
 pub mod design;
 pub mod mail;
+pub mod person;
 pub mod plan;
 pub mod project;
 pub mod retention;

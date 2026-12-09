@@ -4,7 +4,7 @@ use uuid::Uuid;
 use crate::{
     auth::{get_user_1, get_user_2},
     create_project, get_client,
-    plan::{create_team_without_mail, plan_json_referencing_team, set_start_point},
+    plan::{create_team_without_mail, plan_json_referencing_team, set_end_point},
     team::{post_test::create_team, self_service::execute_cancel},
 };
 
@@ -55,7 +55,7 @@ fn test_send_route_mails_stale_plan_conflict() {
     create_team(&project_id, &guest_id, &user_id, &token);
     patch_plan_referencing(&project_id, &token, &host_id, &[guest_id]);
 
-    set_start_point(&project_id);
+    set_end_point(&project_id);
 
     let res = execute_send_route_mails(&project_id, &token, false);
     assert_eq!(res.status(), StatusCode::CONFLICT, "Response: {:#?}", res);

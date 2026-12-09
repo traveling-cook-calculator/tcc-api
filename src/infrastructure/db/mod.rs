@@ -5,12 +5,14 @@ pub mod design;
 pub mod email_outbox;
 pub mod models;
 pub mod note;
+pub mod person;
 pub mod plan;
 pub mod point;
 pub mod project;
 pub mod retention;
 pub mod sharing;
 pub mod team;
+pub mod terms;
 
 pub use course::CourseRepository;
 pub use email_outbox::EmailOutboxRepository;

@@ -77,6 +77,8 @@ pub async fn trigger_route_mails(
         }
 
         let new_hash = hash_route(walking_path.as_slice());
+        // A team that has been sent a route mail before gets an update, and the mail says so.
+        let is_update = team.last_route_hash.is_some();
 
         TeamRepository
             .update_last_route_hash(&mut *tx, &team.id, &new_hash)
@@ -86,6 +88,7 @@ pub async fn trigger_route_mails(
             team_name: team.name.clone(),
             project_name: project.name.clone(),
             project_id: Some(project.id),
+            is_update,
         };
 
         let context = to_value(route_update_mail)?;
