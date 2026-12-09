@@ -91,7 +91,7 @@ services:
   # practice. Feel free to add one back if your Mailpit image does ship a
   # usable HTTP probe tool.
   mailpit:
-    image: axllent/mailpit:latest
+    image: axllent/mailpit:v1.34
     container_name: tcc-dev-mailpit
     ports:
       - "1025:1025"
@@ -100,7 +100,7 @@ services:
       - keycloak_net
 
   pgadmin:
-    image: dpage/pgadmin4:latest
+    image: dpage/pgadmin4:9.19.0
     ports:
       - 5050:80
     networks:
@@ -117,7 +117,7 @@ services:
       PGADMIN_CONFIG_MASTER_PASSWORD_REQUIRED: "False"
 
   collector:
-    image: otel/opentelemetry-collector:latest
+    image: otel/opentelemetry-collector:0.166.0
     volumes:
       - ./collector-config.yaml:/etc/otelcol/config.yaml
     command: ["--config=/etc/otelcol/config.yaml"]
@@ -132,7 +132,7 @@ services:
   # Metrics: the collector exposes what the service pushes (OTLP) on :8889,
   # Prometheus scrapes it and evaluates alerts.yml.
   prometheus:
-    image: prom/prometheus:latest
+    image: prom/prometheus:v3.13.7
     container_name: tcc-dev-prometheus
     command:
       - "--config.file=/etc/prometheus/prometheus.yml"
@@ -147,7 +147,7 @@ services:
       - collector
 
   loki:
-    image: grafana/loki:latest
+    image: grafana/loki:3.7.11
     container_name: tcc-dev-loki
     ports:
       - "3100:3100"
@@ -155,7 +155,7 @@ services:
       - keycloak_net
 
   tempo:
-    image: grafana/tempo:latest
+    image: grafana/tempo:3.1.1
     container_name: tcc-dev-tempo
     command: ["-config.file=/etc/tempo.yaml"]
     volumes:
@@ -165,7 +165,7 @@ services:
       - keycloak_net
   
   grafana:
-    image: grafana/grafana:latest
+    image: grafana/grafana:13.3
     container_name: tcc-dev-grafana
     ports:
       - "5000:3000"
